@@ -1,4 +1,10 @@
-// Configuração do Firebase. Deixe null para usar o servidor Node (server.js) ou o modo demonstração.
-// Para hospedar no GitHub Pages, cole aqui o objeto firebaseConfig do seu projeto
-// (Firebase → Configurações do projeto → Seus apps → App da Web).
-export const firebaseConfig = null;
+// Configuração do Firebase do projeto selos-inspecao (estes valores são públicos; a proteção vem do firestore.rules).
+// Deixe null para usar o servidor Node (server.js) ou o modo demonstração.
+export const firebaseConfig = {
+  apiKey: 'AIzaSyB2ailiNe_wawdfZumwroim9OmGpWOFWzs',
+  authDomain: 'selos-inspecao.firebaseapp.com',
+  projectId: 'selos-inspecao',
+  storageBucket: 'selos-inspecao.firebasestorage.app',
+  messagingSenderId: '438804504370',
+  appId: '1:438804504370:web:9978f59fe42120ff72012b',
+};
