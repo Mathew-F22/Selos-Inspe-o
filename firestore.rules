@@ -1,6 +1,8 @@
 rules_version = '2';
 // Regras de segurança do Firestore para o Sistema de Selos de Inspeção.
-// Gestor: lê e altera tudo. Inspetor: lê e cria só o que é dele, nas etapas permitidas.
+// Gestor: lê e altera tudo.
+// ADM: cadastra inspetores e gere só o próprio time (cadastros com ownerId = ADM e registros com teamId = ADM).
+// Inspetor: lê e cria só o que é dele, nas etapas permitidas.
 service cloud.firestore {
   match /databases/{db}/documents {
     function signedIn() { return request.auth != null; }
@@ -8,7 +10,14 @@ service cloud.firestore {
     function isMember() { return signedIn() && exists(memberPath()); }
     function member() { return get(memberPath()).data; }
     function isManager() { return isMember() && member().role == 'manager'; }
+    function isAdmin() { return isMember() && member().role == 'admin'; }
     function me() { return member().userId; }
+    function userPath(id) { return /databases/$(db)/documents/users/$(id); }
+    // responsável (time) do inspetor logado
+    function myOwner() { return get(userPath(me())).data.get('ownerId', null); }
+    // inspetor do time do ADM logado, antes e depois da gravação
+    function teamBefore(id) { return exists(userPath(id)) && get(userPath(id)).data.get('ownerId', null) == me() && get(userPath(id)).data.role == 'requester'; }
+    function teamAfter(id) { return existsAfter(userPath(id)) && getAfter(userPath(id)).data.get('ownerId', null) == me() && getAfter(userPath(id)).data.role == 'requester'; }
     function setupPath() { return /databases/$(db)/documents/config/setup; }
     // primeiro acesso: só quem está criando o config/setup nesta mesma gravação
     function settingUp() {
@@ -25,14 +34,31 @@ service cloud.firestore {
     // matrícula -> e-mail técnico da conta de login (lido antes de entrar; não dá para listar)
     match /logins/{m} {
       allow get: if true;
-      allow write: if isManager() || settingUp();
+      allow create: if isManager() || settingUp() || (isAdmin() && teamAfter(request.resource.data.userId));
+      allow update: if isManager()
+        || (isAdmin() && teamBefore(resource.data.get('userId', '-')) && teamAfter(request.resource.data.userId));
+      allow delete: if isManager() || (isAdmin() && teamBefore(resource.data.get('userId', '-')));
+    }
+
+    // número do inspetor -> cadastro (garante número único mesmo quando o ADM não vê os outros times)
+    match /numbers/{n} {
+      allow get: if isMember();
+      allow list: if isManager();
+      allow create: if isManager() || (isAdmin() && teamAfter(request.resource.data.userId));
+      allow update: if isManager() || (isAdmin() && teamBefore(resource.data.userId) && teamAfter(request.resource.data.userId));
+      allow delete: if isManager() || (isAdmin() && teamBefore(resource.data.userId));
     }
 
     match /members/{uid} {
       allow get: if signedIn() && (uid == request.auth.uid || isManager());
       allow list: if isManager();
-      allow write: if isManager()
-        || (settingUp() && uid == request.auth.uid && request.resource.data.role == 'manager');
+      allow create: if isManager()
+        || (settingUp() && uid == request.auth.uid && request.resource.data.role == 'manager')
+        || (isAdmin() && request.resource.data.role == 'requester' && teamAfter(request.resource.data.userId));
+      allow update: if isManager()
+        || (isAdmin() && resource.data.role == 'requester' && teamBefore(resource.data.userId)
+            && request.resource.data.role == 'requester' && teamAfter(request.resource.data.userId));
+      allow delete: if isManager() || (isAdmin() && resource.data.role == 'requester' && teamBefore(resource.data.userId));
     }
 
     match /settings/{id} {
@@ -40,52 +66,76 @@ service cloud.firestore {
       allow write: if isManager() || settingUp();
     }
 
-    // contador dos códigos SL-AAAA-NNNN
+    // contador dos códigos SL-AAAA-NNNN e versão dos dados
     match /meta/{id} {
-      allow read, write: if isMember();
+      allow read, write: if isMember() || settingUp();
     }
 
     match /users/{id} {
-      allow read: if isMember();
-      allow create, delete: if isManager() || settingUp();
+      allow read: if isManager()
+        || (isMember() && id == me())
+        || (isAdmin() && resource.data.ownerId == me());
+      allow create: if isManager() || settingUp()
+        || (isAdmin() && request.resource.data.role == 'requester' && request.resource.data.ownerId == me());
       allow update: if isManager()
+        || (isAdmin() && resource.data.get('ownerId', null) == me() && resource.data.role == 'requester'
+            && request.resource.data.role == 'requester' && request.resource.data.ownerId == me())
         || (isMember() && id == me()
             && changed().hasOnly(['mustChangePassword', 'lastLoginAt'])
             && (!('mustChangePassword' in changed()) || request.resource.data.mustChangePassword == false));
+      allow delete: if isManager()
+        || (isAdmin() && resource.data.get('ownerId', null) == me() && resource.data.role == 'requester');
     }
 
     match /requests/{id} {
-      allow read: if isManager() || (isMember() && resource.data.userId == me());
+      allow read: if isManager()
+        || (isMember() && resource.data.userId == me())
+        || (isAdmin() && resource.data.teamId == me());
       allow create: if isManager()
+        || (isAdmin() && request.resource.data.teamId == me() && teamBefore(request.resource.data.userId))
         || (isMember() && request.resource.data.userId == me() && request.resource.data.requestedBy == me()
-            && request.resource.data.status == 'pending' && request.resource.data.approvedQty == null);
+            && request.resource.data.status == 'pending' && request.resource.data.approvedQty == null
+            && request.resource.data.get('teamId', null) == myOwner());
       allow update: if isManager()
+        || (isAdmin() && resource.data.get('teamId', null) == me() && request.resource.data.teamId == me())
         || (isMember() && resource.data.userId == me() && request.resource.data.userId == me()
             && changed().hasOnly(['status', 'history', 'receivedAt', 'deliveredAt'])
             && ((resource.data.status == 'pending' && request.resource.data.status == 'cancelled')
                 || (resource.data.status in ['ready', 'delivered'] && request.resource.data.status == 'delivered')));
-      allow delete: if isManager();
+      allow delete: if isManager() || (isAdmin() && resource.data.get('teamId', null) == me());
     }
 
     match /deliveries/{id} {
-      allow read: if isManager() || (isMember() && resource.data.userId == me());
+      allow read: if isManager()
+        || (isMember() && resource.data.userId == me())
+        || (isAdmin() && resource.data.teamId == me());
       allow create: if isManager()
+        || (isAdmin() && request.resource.data.teamId == me() && teamBefore(request.resource.data.userId))
         || (isMember() && request.resource.data.userId == me() && request.resource.data.source == 'request'
-            && request.resource.data.requestId is string);
-      allow update, delete: if isManager();
+            && request.resource.data.requestId is string && request.resource.data.get('teamId', null) == myOwner());
+      allow update: if isManager()
+        || (isAdmin() && resource.data.get('teamId', null) == me() && request.resource.data.teamId == me());
+      allow delete: if isManager() || (isAdmin() && resource.data.get('teamId', null) == me());
     }
 
     match /checks/{id} {
-      allow read: if isManager() || (isMember() && resource.data.userId == me());
+      allow read: if isManager()
+        || (isMember() && resource.data.userId == me())
+        || (isAdmin() && resource.data.teamId == me());
       allow create: if isManager()
-        || (isMember() && request.resource.data.userId == me() && request.resource.data.by == me());
-      allow update, delete: if isManager();
+        || (isAdmin() && request.resource.data.teamId == me() && teamBefore(request.resource.data.userId))
+        || (isMember() && request.resource.data.userId == me() && request.resource.data.by == me()
+            && request.resource.data.get('teamId', null) == myOwner());
+      allow update: if isManager()
+        || (isAdmin() && resource.data.get('teamId', null) == me() && request.resource.data.teamId == me());
+      allow delete: if isManager() || (isAdmin() && resource.data.get('teamId', null) == me());
     }
 
+    // avisos: cada um lê os seus; os gestores dividem a caixa 'role:manager'
     match /notifications/{id} {
-      allow read: if isMember() && resource.data.userId == me();
+      allow read: if isMember() && (resource.data.userId == me() || (isManager() && resource.data.userId == 'role:manager'));
       allow create: if isMember();
-      allow update: if isMember() && resource.data.userId == me() && changed().hasOnly(['read']);
+      allow update: if isManager() || (isMember() && resource.data.userId == me() && changed().hasOnly(['read']));
       allow delete: if isManager();
     }
 

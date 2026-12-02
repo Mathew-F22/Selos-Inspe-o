@@ -293,3 +293,42 @@ export function scenario(v) {
     cost: Math.ceil(period.avg / perRoll) * (Number(v.costPerRoll) || 0),
   };
 }
+
+/**
+ * Divide as bobinas disponíveis entre os inspetores, em cartelas inteiras.
+ *  - 'consumption': proporcional ao consumo de cada um (quem usa mais recebe mais)
+ *  - 'equal': partes iguais
+ *  - 'need': nivela a cobertura — prioriza quem tem menos dias de estoque até todos ficarem iguais
+ * people: [{ id, rate (selos/dia útil), stock }]
+ */
+export function distributeRolls(rolls, people, { method = 'consumption', sealsPerRoll = 15000, sealsPerCard = 500 } = {}) {
+  const card = Math.max(1, sealsPerCard);
+  const totalSeals = Math.max(0, Math.round(rolls * sealsPerRoll));
+  const totalCards = Math.floor(totalSeals / card);
+  const n = people.length;
+  const cards = new Array(n).fill(0);
+  if (n && totalCards) {
+    if (method === 'need') {
+      // entrega cartela a cartela para quem estiver com menos dias de cobertura
+      const cover = (i) => (people[i].stock + cards[i] * card) / Math.max(1, people[i].rate);
+      for (let k = 0; k < totalCards; k++) {
+        let best = 0; for (let i = 1; i < n; i++) if (cover(i) < cover(best)) best = i;
+        cards[best]++;
+      }
+    } else {
+      const w = people.map((p) => (method === 'equal' ? 1 : Math.max(1, p.rate)));
+      const sw = w.reduce((a, b) => a + b, 0);
+      const exact = w.map((x) => (totalCards * x) / sw);
+      exact.forEach((x, i) => (cards[i] = Math.floor(x)));
+      let left = totalCards - cards.reduce((a, b) => a + b, 0);
+      const order = exact.map((x, i) => [x - Math.floor(x), i]).sort((a, b) => b[0] - a[0]);
+      for (let k = 0; left > 0; k++, left--) cards[order[k % n][1]]++;
+    }
+  }
+  const rows = people.map((p, i) => {
+    const seals = cards[i] * card;
+    return { ...p, cards: cards[i], seals, coverBefore: p.rate > 0 ? p.stock / p.rate : Infinity, coverAfter: p.rate > 0 ? (p.stock + seals) / p.rate : Infinity };
+  });
+  const used = cards.reduce((a, b) => a + b, 0) * card;
+  return { rows, totalSeals, totalCards, used, leftover: totalSeals - used, perInspectorAvg: n ? used / n : 0 };
+}

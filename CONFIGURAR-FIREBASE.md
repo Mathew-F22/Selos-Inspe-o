@@ -39,6 +39,10 @@ Abra o link **logo depois de publicar**. A tela **Criar gestor** aparece uma ún
    - Android: Chrome → ⋮ → **Instalar app**
    - iPhone: Safari → Compartilhar → **Adicionar à Tela de Início**
 
+## Quando as regras mudarem
+
+Sempre que o arquivo `firestore.rules` for atualizado, abra **Firestore Database → Regras**, apague o texto, cole o conteúdo novo e clique em **Publicar**. Sem isso o site novo funciona com as regras antigas e algumas ações (por exemplo, as do ADM) são recusadas.
+
 ## Limites do plano gratuito
 
 O plano Spark permite 50 mil leituras e 20 mil gravações por dia. Uma equipe de cerca de 20 pessoas usa uma pequena fração disso. O app só lê o que mudou, graças à sincronização em tempo real e ao cache no aparelho.

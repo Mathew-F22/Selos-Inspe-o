@@ -1,14 +1,21 @@
 import { createApi } from './api.js';
-import { STATUS, REASONS } from './core/service.js';
+import { STATUS, REASONS, ROLE_LABEL, SHIFTS } from './core/service.js';
 import {
   estimateStock, demandProjection, managerKpis, requestAnomaly, deliveredQty, weeklyDemand, DAY, mergeDeliveries,
-  rollsFor, rollsCeil, isEmergency, consumptionModel, safetyLabel, workflowRolls, scenario, OPEN_STATUSES,
+  rollsFor, rollsCeil, isEmergency, consumptionModel, safetyLabel, workflowRolls, scenario, OPEN_STATUSES, distributeRolls,
 } from './core/analytics.js';
 import { esc, $, $$, fmt, icon, initials, sealSVG, toast, openWindow, confirmWindow, closeAllWindows, copyText, weeklyChart, stockChart, bindChart, gauge, sparkline } from './ui.js';
 
 const app = $('#app');
 const S = { api: null, data: null, route: '', filters: { status: 'all', q: '', period: '90', emerg: 'all' }, inspView: 'list', prodSel: new Set(), approveSel: new Set(), calc: null, delivPeriod: '90' };
+// Hierarquia: gestor (vê e gere tudo) > ADM (só o time que cadastrou) > inspetor
 const isManager = () => S.data?.user.role === 'manager';
+const isAdmin = () => S.data?.user.role === 'admin';
+const isStaff = () => isManager() || isAdmin();
+const roleLabel = (r) => ROLE_LABEL[r] || r;
+const shiftLabel = (x) => ({ A: '1º Turno', B: '2º Turno', C: '3º Turno', ADM: '' }[x] ?? x ?? '');
+const admins = () => S.data.users.filter((u) => u.role === 'admin');
+const teamName = (u) => { const o = u.ownerId && S.data.users.find((x) => x.id === u.ownerId); return o ? `${o.role === 'admin' ? 'ADM' : 'Gestor'} · ${o.name}` : (u.ownerName || 'Gestor (direto)'); };
 const settings = () => S.data.settings;
 const lsGet = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
 const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
@@ -82,12 +89,13 @@ const MGR_ROUTES = [
   { id: 'historico', label: 'Histórico', icon: 'list' },
   { id: 'entregas', label: 'Entregas', icon: 'box', section: 'Colaboradores', desktopLabel: 'Levantamento de entregas' },
   { id: 'inspetores', label: 'Inspetores', icon: 'people' },
+  { id: 'adms', label: 'ADMs', icon: 'key', managerOnly: true },
   { id: 'calculadora', label: 'Calculadora', icon: 'counter', section: 'Planejamento' },
-  { id: 'configuracoes', label: 'Parâmetros', icon: 'gear' },
-  { id: 'auditoria', label: 'Auditoria', icon: 'shield' },
+  { id: 'configuracoes', label: 'Parâmetros', icon: 'gear', managerOnly: true },
+  { id: 'auditoria', label: 'Auditoria', icon: 'shield', managerOnly: true },
   { id: 'perfil', label: 'Perfil', icon: 'person', mobileOnly: true },
 ];
-const routes = () => (isManager() ? MGR_ROUTES : REQ_ROUTES);
+const routes = () => (isStaff() ? MGR_ROUTES.filter((r) => !r.managerOnly || isManager()) : REQ_ROUTES);
 const currentRoute = () => { const h = location.hash.replace('#', ''); return routes().find((x) => x.id === h)?.id || routes()[0].id; };
 const go = (id) => { if (location.hash === `#${id}`) render(); else location.hash = id; };
 
@@ -108,7 +116,7 @@ function renderShell() {
     const b = r.badge?.() || 0;
     return `${r.section ? `<div class="nav-section">${r.section}</div>` : ''}<a class="nav-item" href="#${r.id}" ${S.route === r.id ? 'aria-current="page"' : ''}>${icon(r.icon)}<span>${r.desktopLabel || r.label}</span>${b ? `<span class="badge" ${r.quiet ? 'style="background:var(--tint)"' : ''}>${b}</span>` : ''}</a>`;
   }).join('');
-  const mobileTabs = isManager() ? rs.filter((r) => ['painel', 'aprovacoes', 'entregas', 'inspetores', 'perfil'].includes(r.id)) : rs.filter((r) => r.id !== 'calculadora');
+  const mobileTabs = isStaff() ? rs.filter((r) => ['painel', 'aprovacoes', 'entregas', 'inspetores', 'perfil'].includes(r.id)) : rs.filter((r) => r.id !== 'calculadora');
   const view = VIEWS[S.route]();
   app.innerHTML = `
   <div class="shell">
@@ -117,7 +125,7 @@ function renderShell() {
       ${navItems}
       <div class="spacer"></div>
       ${S.api.mode === 'demo' ? `<div class="notice info small" style="margin:0 4px 8px">${icon('info')}<span>Modo demonstração: os dados ficam só neste navegador.</span></div>` : ''}
-      <button class="me-chip" data-go="perfil"><div class="avatar">${esc(initials(u.name))}</div><div class="who"><b>${esc(u.name)}</b><span>${isManager() ? 'Gestor' : `Inspetor nº ${esc(u.inspectorNumber || '—')}`}</span></div></button>
+      <button class="me-chip" data-go="perfil"><div class="avatar">${esc(initials(u.name))}</div><div class="who"><b>${esc(u.name)}</b><span>${isStaff() ? roleLabel(u.role) : `Inspetor nº ${esc(u.inspectorNumber || '—')}`}</span></div></button>
     </aside>
     <main class="main">
       <div class="topbar" id="topbar">
@@ -179,7 +187,7 @@ function renderLogin() {
         <button class="btn btn-primary btn-block" id="lg-btn" type="submit" style="min-height:50px">Entrar</button>
         <div class="hint">Esqueceu a senha? Peça ao gestor da Qualidade para redefinir. Nenhum e-mail é necessário.</div>
         ${demo ? `<div class="demo-box"><b style="color:var(--fg)">Demonstração</b>Toque em um perfil para entrar com dados de exemplo.
-          <div class="row"><button type="button" class="btn btn-tint btn-sm" data-demo="1001|gestor123">Gestor · 1001</button><button type="button" class="btn btn-tint btn-sm" data-demo="2015|selo123">Inspetora na margem · 2015</button><button type="button" class="btn btn-tint btn-sm" data-demo="2001|selo123">Inspetora com estoque · 2001</button><button type="button" class="btn btn-tint btn-sm" data-demo="2018|linha4821">Primeiro acesso · 2018</button></div></div>` : ''}
+          <div class="row"><button type="button" class="btn btn-tint btn-sm" data-demo="1001|gestor123">Gestor · 1001</button><button type="button" class="btn btn-tint btn-sm" data-demo="3001|adm123">ADM · 3001</button><button type="button" class="btn btn-tint btn-sm" data-demo="2015|selo123">Inspetora na margem · 2015</button><button type="button" class="btn btn-tint btn-sm" data-demo="2001|selo123">Inspetora com estoque · 2001</button><button type="button" class="btn btn-tint btn-sm" data-demo="2018|linha4821">Primeiro acesso · 2018</button></div></div>` : ''}
       </form>
     </section>
   </div>`;
@@ -314,7 +322,7 @@ const VIEWS = {
     const installCard = !isStandalone() && S.api.online ? `<div class="install-banner">${icon('phone')}<div style="flex:1"><b>Instale o app no celular</b><p>Acesso com um toque, direto da tela inicial.</p></div><button class="btn btn-sm" data-action="install">Instalar</button></div>` : '';
     return {
       title: `Olá, ${u.name.split(' ')[0]}`,
-      sub: `Inspetor nº ${esc(u.inspectorNumber || '—')} · ${esc(u.sector || '')}${u.shift ? ` · turno ${esc(u.shift)}` : ''}`,
+      sub: `Inspetor nº ${esc(u.inspectorNumber || '—')} · ${esc(u.sector || '')}${shiftLabel(u.shift) ? ` · ${esc(shiftLabel(u.shift))}` : ''}`,
       html: `
       ${installCard}
       <div class="grid grid-2">
@@ -472,7 +480,7 @@ const VIEWS = {
       html: `
       <section class="card flex" style="gap:16px">
         <div class="avatar lg">${esc(initials(u.name))}</div>
-        <div style="flex:1;min-width:0"><h2 style="font-size:22px">${esc(u.name)}</h2><div class="muted">Matrícula ${esc(u.matricula)} · ${isManager() ? 'Gestor' : 'Requerente'}${u.inspectorNumber ? ` · inspetor nº ${esc(u.inspectorNumber)}` : ''}</div></div>
+        <div style="flex:1;min-width:0"><h2 style="font-size:22px">${esc(u.name)}</h2><div class="muted">Matrícula ${esc(u.matricula)} · ${roleLabel(u.role)}${u.inspectorNumber ? ` · inspetor nº ${esc(u.inspectorNumber)}` : ''}</div></div>
         ${u.inspectorNumber ? sealSVG(u.inspectorNumber, 72, settings().sealColor) : ''}
       </section>
       <div class="list-head">Conta</div>
@@ -498,7 +506,7 @@ const VIEWS = {
       inspectors: s.inspectorsPlanned, taktPerHour: s.taktPerHour, opTimeSec: s.opTimeSec, rotationHours: s.rotationHours,
       postsMin: s.postsMin, postsMax: s.postsMax, postsAvg: s.postsAvg, sealsPerProduct: s.sealsPerProduct, workdaysPerWeek: s.workdaysPerWeek,
       sealsPerRoll: s.sealsPerRoll, sealsPerCard: perCard(), periodDays: 22, safetyType: s.safetyType, safetyValue: s.safetyValue, leadTimeDays: s.leadTimeDays,
-      currentStock: isManager() ? s.sealsPerRoll : stockFor(S.data.user.id).stock, costPerRoll: s.costPerRoll,
+      currentStock: isStaff() ? s.sealsPerRoll : stockFor(S.data.user.id).stock, costPerRoll: s.costPerRoll,
     });
     const field = (k, label, hint = '') => `<div class="field"><label for="c-${k}">${label}</label><input class="input" id="c-${k}" data-k="${k}" inputmode="decimal" value="${esc(v[k])}">${hint ? `<span class="hint">${hint}</span>` : ''}</div>`;
     return {
@@ -525,7 +533,17 @@ const VIEWS = {
           ${field('currentStock', 'Estoque atual de um inspetor (selos)', 'Para calcular a data de reimpressão e de fim.')}
         </form>
         <div class="span-2 stack" id="calc-out"></div>
-      </div>`,
+      </div>
+      ${isStaff() ? `<section class="card stack" id="dist">
+        <div class="card-head" style="margin:0"><h3>Distribuir bobinas</h3><span class="sub">Informe quantas bobinas você tem e veja quantos selos cada inspetor recebe</span></div>
+        <div class="grid grid-4" style="gap:12px;align-items:end">
+          <div class="field"><label for="d-rolls">Bobinas disponíveis</label><input class="input" id="d-rolls" data-d="rolls" inputmode="decimal" value="${esc(S.dist?.rolls ?? 1)}"></div>
+          <div class="field"><label for="d-method">Como dividir</label><select class="input" id="d-method" data-d="method">${[['consumption', 'Por consumo'], ['equal', 'Partes iguais'], ['need', 'Menor estoque primeiro']].map(([k, l]) => `<option value="${k}" ${(S.dist?.method || 'consumption') === k ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
+          ${isManager() ? `<div class="field"><label for="d-team">Time</label><select class="input" id="d-team" data-d="team"><option value="all">Todos os inspetores</option>${[...admins().map((a) => [a.id, `ADM · ${a.name}`]), ['direct', 'Direto com o gestor']].map(([id, l]) => `<option value="${id}" ${(S.dist?.team || 'all') === id ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></div>` : '<div></div>'}
+          <button class="btn" id="d-copy" type="button">${icon('copy')}Copiar divisão</button>
+        </div>
+        <div id="dist-out"></div>
+      </section>` : ''}`,
       mount(root) {
         const out = $('#calc-out', root);
         const draw = () => {
@@ -567,6 +585,42 @@ const VIEWS = {
         root.addEventListener('input', (e) => { const k = e.target.dataset?.k; if (!k) return; v[k] = Number(String(e.target.value).replace(',', '.')) || 0; draw(); });
         root.addEventListener('click', (e) => { const b = e.target.closest('[data-st]'); if (b) { v.safetyType = b.dataset.st; $$('[data-st]', root).forEach((x) => x.setAttribute('aria-pressed', x === b)); draw(); } });
         draw();
+        const dOut = $('#dist-out', root);
+        if (dOut) {
+          const d = S.dist || (S.dist = { rolls: 1, method: 'consumption', team: 'all' });
+          const managerIds = new Set(S.data.users.filter((x) => x.role === 'manager').map((x) => x.id));
+          let last = null;
+          const drawDist = () => {
+            const s2 = settings();
+            const people = S.data.users.filter((u) => u.role === 'requester' && u.active !== false)
+              .filter((u) => d.team === 'all' || (d.team === 'direct' ? (!u.ownerId || managerIds.has(u.ownerId)) : u.ownerId === d.team))
+              .map((u) => { const e = stockFor(u.id); return { id: u.id, name: u.name, num: u.inspectorNumber, team: teamName(u), rate: e.rate, stock: e.stock }; })
+              .sort((a, b) => Number(a.num) - Number(b.num) || a.name.localeCompare(b.name));
+            const r = distributeRolls(Number(String(d.rolls).replace(',', '.')) || 0, people, { method: d.method, sealsPerRoll: s2.sealsPerRoll, sealsPerCard: perCard() });
+            last = r;
+            const cov = (x) => (Number.isFinite(x) ? `${fmt.n1(x)} d` : '—');
+            dOut.innerHTML = !people.length ? empty('people', 'Nenhum inspetor neste time', 'Cadastre inspetores para dividir as bobinas.') : `
+              <div class="grid grid-4" style="gap:12px;margin-bottom:12px">
+                <div class="kpi"><span class="k-label">Total</span><span class="k-value" style="font-size:22px">${fmt.n(r.totalSeals)}</span><span class="k-foot">selos · ${fmt.n(r.totalCards)} cartelas</span></div>
+                <div class="kpi"><span class="k-label">Inspetores</span><span class="k-value" style="font-size:22px">${people.length}</span><span class="k-foot">ativos ${isManager() && d.team !== 'all' ? 'no time' : ''}</span></div>
+                <div class="kpi"><span class="k-label">Média por inspetor</span><span class="k-value" style="font-size:22px">${fmt.n(r.perInspectorAvg)}</span><span class="k-foot">${fmt.n1(r.perInspectorAvg / perCard())} cartelas</span></div>
+                <div class="kpi"><span class="k-label">Sobra</span><span class="k-value" style="font-size:22px">${fmt.n(r.leftover)}</span><span class="k-foot">selos que não fecham uma cartela</span></div>
+              </div>
+              <div class="table-wrap"><table class="data"><thead><tr><th>Nº</th><th>Inspetor</th>${isManager() ? '<th>Time</th>' : ''}<th class="r">Consumo/dia</th><th class="r">Estoque hoje</th><th class="r">Recebe</th><th class="r">Cobertura</th></tr></thead><tbody>
+                ${r.rows.map((x) => `<tr style="cursor:default"><td>${esc(x.num || '—')}</td><td>${esc(x.name)}</td>${isManager() ? `<td class="muted">${esc(x.team)}</td>` : ''}<td class="r">${fmt.n(x.rate)}</td><td class="r">${fmt.n(x.stock)}</td><td class="r"><b>${fmt.n(x.cards)} cartela${x.cards === 1 ? '' : 's'}</b><br><span class="muted">${fmt.n(x.seals)} selos</span></td><td class="r">${cov(x.coverBefore)} → <b>${cov(x.coverAfter)}</b></td></tr>`).join('')}
+                <tr class="dist-total" style="cursor:default"><td></td><td><b>Total</b></td>${isManager() ? '<td></td>' : ''}<td class="r">${fmt.n(people.reduce((a, x) => a + x.rate, 0))}</td><td class="r">${fmt.n(people.reduce((a, x) => a + x.stock, 0))}</td><td class="r"><b>${fmt.n(r.used / perCard())} cartelas</b><br><span class="muted">${fmt.n(r.used)} selos</span></td><td></td></tr>
+              </tbody></table></div>
+              <p class="hint" style="margin:8px 0 0">${{ consumption: 'Cada inspetor recebe na proporção do quanto usa por dia.', equal: 'Todos recebem a mesma quantidade de cartelas.', need: 'As cartelas vão primeiro para quem tem menos dias de selo. No fim, todos ficam com a cobertura mais parecida possível.' }[d.method]} Cobertura = dias úteis que o estoque dura.</p>`;
+          };
+          root.addEventListener('input', (e) => { const k = e.target.dataset?.d; if (!k) return; d[k] = e.target.value; drawDist(); });
+          root.addEventListener('change', (e) => { const k = e.target.dataset?.d; if (!k) return; d[k] = e.target.value; drawDist(); });
+          $('#d-copy', root).onclick = () => {
+            if (!last) return;
+            const lines = [`Divisão de ${d.rolls} bobina(s): ${fmt.n(last.totalSeals)} selos`, ...last.rows.map((x) => `${x.num || '—'} · ${x.name}: ${x.cards} cartelas (${fmt.n(x.seals)} selos)`), `Sobra: ${fmt.n(last.leftover)} selos`];
+            copyText(lines.join('\n')).then((ok) => toast(ok ? 'Divisão copiada' : 'Não foi possível copiar'));
+          };
+          drawDist();
+        }
       },
     };
   },
@@ -648,7 +702,7 @@ const VIEWS = {
       return `<article class="card stack" style="gap:14px;${isEmergency(r) ? 'box-shadow:inset 3px 0 0 var(--bad), var(--shadow-1)' : ''}">
         <div class="flex" style="align-items:flex-start">
           <label class="flex" style="gap:10px;cursor:pointer"><input type="checkbox" data-sel="${r.id}" ${S.approveSel.has(r.id) ? 'checked' : ''} style="width:20px;height:20px" aria-label="Selecionar ${esc(r.code)}">${miniSeal(r.inspectorNumber)}</label>
-          <div style="flex:1;min-width:0"><div style="font-weight:650">${esc(r.userName)}</div><div class="small muted">${esc(r.code)} · ${esc(r.sector)} · turno ${esc(r.shift)}</div>
+          <div style="flex:1;min-width:0"><div style="font-weight:650">${esc(r.userName)}</div><div class="small muted">${esc(r.code)} · ${esc(r.sector)}${shiftLabel(r.shift) ? ` · ${esc(shiftLabel(r.shift))}` : ''}</div>
             <div class="small" style="margin-top:2px">${fmt.dt(r.createdAt)} · solicitado por ${esc(r.requestedByName || r.userName)}</div></div>
           <div class="flex">${emergPill(r)}${!isEmergency(r) ? '<span class="pill neutral">Normal</span>' : ''}${an?.flag ? `<span class="pill level-warning">${icon('alert')}Acima do padrão</span>` : ''}</div>
         </div>
@@ -777,43 +831,97 @@ const VIEWS = {
           <td><button class="btn btn-tint btn-sm" data-action="newDelivery" data-uid="${u.id}">${icon('plus')}Entrega</button></td></tr>`).join('')}
       </tbody></table></div>
       <div class="list-head">Últimos registros</div>
-      <div class="list">${recent.map((d) => { const u = S.data.users.find((x) => x.id === d.userId); return `<div class="row indent">${miniSeal(d.inspectorNumber || u?.inspectorNumber)}<div class="grow"><div class="t1">${esc(d.userName || u?.name || '—')} · ${fmtCards(d.quantity)}</div><div class="t2">${fmt.dt(d.at)} · ${fmt.n(d.quantity)} selos · ${d.requestId ? `pelo fluxo${d.requestCode ? ` (${esc(d.requestCode)})` : ''}` : `registro manual${d.byName ? ` de ${esc(d.byName)}` : ''}`}${d.note ? ` · ${esc(d.note)}` : ''}</div></div>${d.source === 'manual' ? `<button class="btn btn-icon btn-sm" data-action="deleteDelivery" data-id="${d.id}" aria-label="Apagar registro">${icon('trash')}</button>` : ''}</div>`; }).join('') || empty('box', 'Nenhuma entrega', '')}</div>`,
+      <div class="list">${recent.map((d) => { const u = S.data.users.find((x) => x.id === d.userId); return `<div class="row indent">${miniSeal(d.inspectorNumber || u?.inspectorNumber)}<div class="grow"><div class="t1">${esc(d.userName || u?.name || '—')} · ${fmtCards(d.quantity)}</div><div class="t2">${fmt.dt(d.at)} · ${fmt.n(d.quantity)} selos · ${d.requestId ? `pelo fluxo${d.requestCode ? ` (${esc(d.requestCode)})` : ''}` : `registro manual${d.byName ? ` de ${esc(d.byName)}` : ''}`}${d.note ? ` · ${esc(d.note)}` : ''}</div></div>${!String(d.id).startsWith('r-') ? `<button class="btn btn-icon btn-sm" data-action="deleteRecord" data-kind="delivery" data-id="${d.id}" aria-label="Excluir registro" title="Excluir registro">${icon('trash')}</button>` : ''}</div>`; }).join('') || empty('box', 'Nenhuma entrega', '')}</div>`,
     };
   },
 
   inspetores() {
     const s = settings();
-    const users = S.data.users.slice().sort((a, b) => (a.role === b.role ? (Number(a.inspectorNumber) || 0) - (Number(b.inspectorNumber) || 0) : a.role === 'manager' ? 1 : -1));
+    const all = S.data.users.filter((u) => u.role === 'requester');
+    const byNum = (a, b) => (Number(a.inspectorNumber) || 0) - (Number(b.inspectorNumber) || 0);
     const q = (S.filters.uq || '').toLowerCase();
-    const shown = users.filter((u) => !q || `${u.name} ${u.matricula} ${u.inspectorNumber} ${u.sector}`.toLowerCase().includes(q));
+    const team = isManager() ? (S.filters.team || 'all') : 'all';
+    const inTeam = (u) => team === 'all' || (team === 'direct' ? !admins().some((a) => a.id === u.ownerId) : u.ownerId === team);
+    const shown = all.filter(inTeam).filter((u) => !q || `${u.name} ${u.matricula} ${u.inspectorNumber} ${u.sector} ${shiftLabel(u.shift)}`.toLowerCase().includes(q)).sort(byNum);
     const weeks = (uid) => weeklyDemand(S.data.requests.filter((r) => r.userId === uid), 8).map((w) => w.qty);
-    const used = new Set(users.map((u) => u.inspectorNumber).filter(Boolean).map(Number));
+    const used = new Set(all.map((u) => u.inspectorNumber).filter(Boolean).map(Number));
     const minN = Math.min(100, ...[...used]);
     const maxN = Math.max(minN + 40, ...used) + 4;
     const nextFree = (() => { for (let n = minN || 1; n < 99999; n++) if (!used.has(n)) return n; return ''; })();
-    const reqCount = users.filter((u) => u.role === 'requester').length;
-    const table = `<div class="table-wrap"><table class="data"><thead><tr><th>Nº</th><th>Nome</th><th>Matrícula</th><th>Setor · turno</th><th class="r">Estoque est.</th><th>Reimpressão</th><th>Acaba</th><th>8 semanas</th><th>Situação</th><th>Último acesso</th></tr></thead><tbody>
-      ${shown.map((u) => { const e = u.role === 'requester' ? stockFor(u.id) : null; const color = e ? (e.level === 'critical' ? 'var(--bad)' : e.level === 'warning' ? 'var(--warn)' : 'var(--seal)') : ''; return `<tr data-action="openInspector" data-id="${u.id}">
-        <td>${u.inspectorNumber ? miniSeal(u.inspectorNumber) : '<span class="pill neutral">Gestor</span>'}</td>
+    const row = (u) => { const e = stockFor(u.id); const color = e.level === 'critical' ? 'var(--bad)' : e.level === 'warning' ? 'var(--warn)' : 'var(--seal)'; return `<tr data-action="openInspector" data-id="${u.id}">
+        <td>${miniSeal(u.inspectorNumber)}</td>
         <td><b>${esc(u.name)}</b>${u.active === false ? ' <span class="pill cancelled">Inativo</span>' : ''}${u.locked ? ' <span class="pill declined">Bloqueado</span>' : ''}${u.mustChangePassword ? ' <span class="pill pending">Senha provisória</span>' : ''}</td>
-        <td>${esc(u.matricula)}</td><td>${esc(u.sector || '—')}${u.shift ? ` · ${esc(u.shift)}` : ''}</td>
-        <td class="r">${e ? `<div class="flex" style="justify-content:flex-end;flex-wrap:nowrap"><span>${fmt.n(e.stock)}</span><div class="meter"><i style="width:${Math.min(100, (e.stock / s.sealsPerRoll) * 100)}%;background:${color}"></i></div></div>` : '—'}</td>
-        <td>${e ? (e.canRequest ? '<b>Agora</b>' : fmt.date(e.reprintAt)) : '—'}</td><td>${e?.depletionAt ? fmt.date(e.depletionAt) : '—'}</td>
-        <td>${u.role === 'requester' ? sparkline(weeks(u.id)) : ''}</td>
-        <td>${e ? levelPill(e.level) : ''}</td><td>${fmt.rel(u.lastLoginAt)}</td></tr>`; }).join('')}
-      </tbody></table></div>`;
-    const numbers = `<section class="card"><div class="card-head"><h3>Mapa de números</h3><span class="sub">${used.size} em uso · próximo livre: <b>${nextFree}</b></span></div>
-      <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(64px,1fr));gap:12px">${Array.from({ length: maxN - minN + 1 }, (_, i) => minN + i).map((n) => { const u = users.find((x) => Number(x.inspectorNumber) === n); return u ? `<button style="border:0;background:none;cursor:pointer;display:grid;justify-items:center;gap:4px;padding:0;opacity:${u.active === false ? 0.4 : 1};color:var(--fg)" data-action="openInspector" data-id="${u.id}" title="${esc(u.name)}">${sealSVG(n, 56, s.sealColor, { label: '' })}<span class="small" style="max-width:64px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(u.name.split(' ')[0])}</span></button>` : `<button style="border:0;background:none;cursor:pointer;display:grid;justify-items:center;gap:4px;padding:0" data-action="newUser" data-num="${n}" title="Livre — cadastrar"><div style="width:56px;height:56px;border-radius:50%;border:2px dashed var(--sep-strong);display:grid;place-items:center;color:var(--fg-3);font-weight:700;font-size:13px">${n}</div><span class="small muted">livre</span></button>`; }).join('')}</div></section>`;
+        <td>${esc(u.matricula)}</td><td>${esc(u.sector || '—')}${shiftLabel(u.shift) ? ` · ${esc(shiftLabel(u.shift))}` : ''}</td>
+        <td class="r"><div class="flex" style="justify-content:flex-end;flex-wrap:nowrap"><span>${fmt.n(e.stock)}</span><div class="meter"><i style="width:${Math.min(100, (e.stock / s.sealsPerRoll) * 100)}%;background:${color}"></i></div></div></td>
+        <td>${e.canRequest ? '<b>Agora</b>' : fmt.date(e.reprintAt)}</td><td>${e.depletionAt ? fmt.date(e.depletionAt) : '—'}</td>
+        <td>${sparkline(weeks(u.id))}</td>
+        <td>${levelPill(e.level)}</td><td>${fmt.rel(u.lastLoginAt)}</td></tr>`; };
+    const head = `<thead><tr><th>Nº</th><th>Nome</th><th>Matrícula</th><th>Setor · turno</th><th class="r">Estoque est.</th><th>Reimpressão</th><th>Acaba</th><th>8 semanas</th><th>Situação</th><th>Último acesso</th></tr></thead>`;
+    // gestor: um bloco por responsável (cada ADM e o gestor direto)
+    let body;
+    if (isManager() && team === 'all') {
+      const groups = [...admins().map((a) => ({ key: a.id, title: `Time de ${a.name}`, sub: `ADM · matrícula ${a.matricula}${shiftLabel(a.shift) ? ` · ${shiftLabel(a.shift)}` : ''}`, list: shown.filter((u) => u.ownerId === a.id) })),
+        { key: 'direct', title: 'Direto com o gestor', sub: 'Inspetores sem ADM responsável', list: shown.filter((u) => !admins().some((a) => a.id === u.ownerId)) }].filter((g) => g.list.length);
+      body = groups.map((g) => `<tbody><tr class="group-row"><td colspan="10"><div class="flex between"><span><b>${esc(g.title)}</b> <span class="muted small">· ${esc(g.sub)} · ${g.list.length} inspetor${g.list.length === 1 ? '' : 'es'}</span></span>${g.key !== 'direct' ? `<button class="btn btn-sm btn-plain" data-action="openAdmin" data-id="${g.key}">Ver ADM</button>` : ''}</div></td></tr>${g.list.map(row).join('')}</tbody>`).join('');
+    } else body = `<tbody>${shown.map(row).join('')}</tbody>`;
+    const table = `<div class="table-wrap"><table class="data">${head}${body}</table></div>${shown.length ? '' : empty('people', 'Nenhum inspetor aqui', isAdmin() ? 'Cadastre o primeiro inspetor do seu time.' : 'Ajuste a busca ou o filtro de time.')}`;
+    const numbers = `<section class="card"><div class="card-head"><h3>Mapa de números</h3><span class="sub">${used.size} em uso${isAdmin() ? ' no seu time' : ''} · próximo livre: <b>${nextFree}</b></span></div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(64px,1fr));gap:12px">${Array.from({ length: maxN - minN + 1 }, (_, i) => minN + i).map((n) => { const u = all.find((x) => Number(x.inspectorNumber) === n); return u ? `<button style="border:0;background:none;cursor:pointer;display:grid;justify-items:center;gap:4px;padding:0;opacity:${u.active === false ? 0.4 : 1};color:var(--fg)" data-action="openInspector" data-id="${u.id}" title="${esc(u.name)}">${sealSVG(n, 56, s.sealColor, { label: '' })}<span class="small" style="max-width:64px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(u.name.split(' ')[0])}</span></button>` : `<button style="border:0;background:none;cursor:pointer;display:grid;justify-items:center;gap:4px;padding:0" data-action="newUser" data-num="${n}" title="Livre — cadastrar"><div style="width:56px;height:56px;border-radius:50%;border:2px dashed var(--sep-strong);display:grid;place-items:center;color:var(--fg-3);font-weight:700;font-size:13px">${n}</div><span class="small muted">livre</span></button>`; }).join('')}</div>
+      ${isAdmin() ? '<p class="hint" style="margin:12px 0 0">O mapa mostra só o seu time. Se um número já for de outro time, o sistema avisa ao salvar.</p>' : ''}</section>`;
+    const teamSel = isManager() ? `<select class="input" id="u-team" style="width:auto;min-width:200px"><option value="all">Todos os times</option>${admins().map((a) => `<option value="${a.id}" ${team === a.id ? 'selected' : ''}>Time de ${esc(a.name)}</option>`).join('')}<option value="direct" ${team === 'direct' ? 'selected' : ''}>Direto com o gestor</option></select>` : '';
     return {
-      title: 'Inspetores',
-      sub: `${reqCount} inspetores (planejado: ${s.inspectorsPlanned}) · ${users.length - reqCount} gestores`,
-      actions: `<button class="btn btn-primary btn-sm" data-action="newUser" data-num="${nextFree}">${icon('plus')}Novo cadastro</button>`,
-      html: `<div class="toolbar"><div class="search">${icon('search')}<input class="input" id="u-q" placeholder="Buscar por nome, matrícula, número ou setor" value="${esc(S.filters.uq || '')}"></div>
+      title: isAdmin() ? 'Meu time' : 'Inspetores',
+      sub: isAdmin() ? `${all.length} inspetor${all.length === 1 ? '' : 'es'} cadastrados por você` : `${all.length} inspetores (planejado: ${s.inspectorsPlanned}) · ${admins().length} ADM${admins().length === 1 ? '' : 's'}`,
+      actions: `<button class="btn btn-primary btn-sm" data-action="newUser" data-num="${nextFree}">${icon('plus')}Novo inspetor</button>`,
+      html: `<div class="toolbar"><div class="search">${icon('search')}<input class="input" id="u-q" placeholder="Buscar por nome, matrícula, número, setor ou turno" value="${esc(S.filters.uq || '')}"></div>${teamSel}
         <div class="segmented"><button data-action="inspView" data-v="list" aria-pressed="${S.inspView === 'list'}">Lista</button><button data-action="inspView" data-v="numbers" aria-pressed="${S.inspView === 'numbers'}">Números</button></div></div>
         ${S.inspView === 'list' ? table : numbers}`,
       mount(root) {
         let t; $('#u-q', root)?.addEventListener('input', (e) => { clearTimeout(t); t = setTimeout(() => { S.filters.uq = e.target.value; renderSoft(); const x = $('#u-q'); x.focus(); x.setSelectionRange(x.value.length, x.value.length); }, 250); });
+        $('#u-team', root)?.addEventListener('change', (e) => { S.filters.team = e.target.value; renderSoft(); });
       },
+    };
+  },
+
+  // ======== Aba de ADMs (só gestor) ========
+  adms() {
+    const s = settings();
+    const monthStart = new Date(); monthStart.setDate(1); monthStart.setHours(0, 0, 0, 0);
+    const insp = S.data.users.filter((u) => u.role === 'requester');
+    const mgrs = S.data.users.filter((u) => u.role === 'manager');
+    const block = (a) => {
+      const team = insp.filter((u) => u.ownerId === a.id).sort((x, y) => (Number(x.inspectorNumber) || 0) - (Number(y.inspectorNumber) || 0));
+      const ids = new Set(team.map((u) => u.id));
+      const pend = S.data.requests.filter((r) => ids.has(r.userId) && r.status === 'pending').length;
+      const month = S.data.allDeliveries.filter((d) => ids.has(d.userId) && d.at >= monthStart.getTime()).reduce((x, d) => x + d.quantity, 0);
+      const ests = team.map((u) => ({ u, e: stockFor(u.id) }));
+      const crit = ests.filter((x) => x.e.level === 'critical').length;
+      return `<section class="card" style="padding:0;overflow:hidden">
+        <div class="flex between" style="padding:18px 20px;gap:14px;flex-wrap:wrap;border-bottom:1px solid var(--sep)">
+          <div class="flex" style="gap:14px"><div class="avatar">${esc(initials(a.name))}</div><div><div style="font-weight:650;font-size:17px">${esc(a.name)}${a.active === false ? ' <span class="pill cancelled">Inativo</span>' : ''}${a.mustChangePassword ? ' <span class="pill pending">Senha provisória</span>' : ''}</div><div class="small muted">ADM · matrícula ${esc(a.matricula)}${shiftLabel(a.shift) ? ` · ${esc(shiftLabel(a.shift))}` : ''} · último acesso ${fmt.rel(a.lastLoginAt)}</div></div></div>
+          <div class="chip-row" style="margin:0"><button class="btn btn-sm btn-tint" data-action="newUser" data-owner="${a.id}">${icon('plus')}Inspetor no time</button><button class="btn btn-sm" data-action="openInspector" data-id="${a.id}">${icon('edit')}Gerir ADM</button></div>
+        </div>
+        <div class="grid grid-4" style="gap:0;border-bottom:1px solid var(--sep)">
+          <div class="kpi" style="padding:14px 20px"><span class="k-label">Inspetores</span><span class="k-value" style="font-size:22px">${team.length}</span></div>
+          <div class="kpi" style="padding:14px 20px"><span class="k-label">Aguardando aprovação</span><span class="k-value" style="font-size:22px">${pend}</span></div>
+          <div class="kpi" style="padding:14px 20px"><span class="k-label">Entregue no mês</span><span class="k-value" style="font-size:22px">${fmt.n(cardsOf(month))}<small>cartelas</small></span></div>
+          <div class="kpi" style="padding:14px 20px"><span class="k-label">Críticos</span><span class="k-value" style="font-size:22px;${crit ? 'color:var(--bad)' : ''}">${crit}</span></div>
+        </div>
+        ${team.length ? `<div class="list" style="box-shadow:none;border-radius:0">${ests.map(({ u, e }) => `<button class="row indent" data-action="openInspector" data-id="${u.id}">${miniSeal(u.inspectorNumber)}<div class="grow"><div class="t1">${esc(u.name)}</div><div class="t2">mat. ${esc(u.matricula)} · ${esc(u.sector || '—')}${shiftLabel(u.shift) ? ` · ${esc(shiftLabel(u.shift))}` : ''} · ≈ ${fmt.n(e.stock)} selos</div></div><div class="end">${levelPill(e.level)}</div>${icon('chevron', 'chev')}</button>`).join('')}</div>` : `<div class="muted small" style="padding:16px 20px">Nenhum inspetor cadastrado por este ADM.</div>`}
+      </section>`;
+    };
+    const direct = insp.filter((u) => !admins().some((a) => a.id === u.ownerId));
+    return {
+      title: 'ADMs',
+      sub: `${admins().length} ADM${admins().length === 1 ? '' : 's'} · cada ADM vê e gere só os inspetores que cadastrou · você vê todos`,
+      actions: `<button class="btn btn-primary btn-sm" data-action="newAdmin">${icon('plus')}Novo ADM</button>`,
+      html: `
+        ${admins().length ? admins().map(block).join('') : `<section class="card">${empty('key', 'Nenhum ADM ainda', 'Crie um ADM para cada responsável de turno. Ele cadastra e gere o próprio time de inspeção.')}</section>`}
+        <div class="list-head">Direto com o gestor · ${direct.length}</div>
+        <div class="list">${direct.map((u) => `<button class="row indent" data-action="openInspector" data-id="${u.id}">${miniSeal(u.inspectorNumber)}<div class="grow"><div class="t1">${esc(u.name)}</div><div class="t2">mat. ${esc(u.matricula)} · ${esc(u.sector || '—')}${shiftLabel(u.shift) ? ` · ${esc(shiftLabel(u.shift))}` : ''}</div></div>${icon('chevron', 'chev')}</button>`).join('') || `<div class="row"><div class="grow t2">Nenhum inspetor sem ADM.</div></div>`}</div>
+        <div class="list-head">Gestores · ${mgrs.length}</div>
+        <div class="list">${mgrs.map((u) => `<button class="row indent" data-action="openInspector" data-id="${u.id}"><div class="avatar">${esc(initials(u.name))}</div><div class="grow"><div class="t1">${esc(u.name)}${u.id === S.data.user.id ? ' <span class="muted small">(você)</span>' : ''}</div><div class="t2">Gestor · matrícula ${esc(u.matricula)} · último acesso ${fmt.rel(u.lastLoginAt)}</div></div>${icon('chevron', 'chev')}</button>`).join('')}</div>
+        <div class="list"><button class="row" data-action="newManager">${icon('plus', 'chev')}<div class="grow"><div class="t1">Novo gestor</div><div class="t2">Acesso total, igual ao seu</div></div></button></div>`,
     };
   },
 
@@ -944,7 +1052,7 @@ const ACTIONS = {
       body: `<div class="field"><label for="dv-u">Colaborador</label><select class="input" id="dv-u">${inspectors.map((u) => `<option value="${u.id}" ${d.uid === u.id ? 'selected' : ''}>${esc(u.inspectorNumber)} · ${esc(u.name)}</option>`).join('')}</select></div>
         <div class="field"><label for="dv-c">Cartelas entregues</label>${cardStepper('dv-c', cardsForRoll(), [[`${fmt.n(cardsForRoll() / 2)} (½ bobina)`, cardsForRoll() / 2], [`${fmt.n(cardsForRoll())} (1 bobina)`, cardsForRoll()]])}<span class="hint" id="dv-h"></span></div>
         <div class="field"><label for="dv-at">Data e hora da entrega</label><input class="input" type="datetime-local" id="dv-at" value="${nowLocal}" max="${nowLocal}"></div>
-        <div class="field"><label for="dv-n">Observação (opcional)</label><input class="input" id="dv-n" maxlength="200" placeholder="Ex.: entrega de balcão no turno B"></div>
+        <div class="field"><label for="dv-n">Observação (opcional)</label><input class="input" id="dv-n" maxlength="200" placeholder="Ex.: entrega de balcão no 2º Turno"></div>
         <div class="notice info">${icon('info')}<span>Use para entregas feitas fora do fluxo. Entregas de solicitações são registradas sozinhas ao marcar “Entregue”.</span></div><div class="error-text" id="dv-e"></div>`,
       foot: `<button class="btn" data-close>Cancelar</button><button class="btn btn-primary" id="dv-ok">Registrar entrega</button>`,
       onMount(win, close) {
@@ -988,12 +1096,13 @@ const ACTIONS = {
     if (!r) return;
     const s = settings();
     const mine = r.userId === S.data.user.id;
-    const m = isManager();
+    const m = isStaff();
     let foot = '<button class="btn" data-close>Fechar</button>';
     if (r.status === 'pending' && (mine || m)) foot = `<button class="btn btn-danger" data-act="cancel">Cancelar pedido</button>` + (m ? `<button class="btn btn-danger" data-act="decline">Recusar</button><button class="btn btn-ok" data-act="approve">Aprovar</button>` : foot);
     if (m && ['approved', 'printing', 'ready'].includes(r.status)) foot = `<button class="btn" data-close>Fechar</button><button class="btn btn-primary" data-act="advance">${{ approved: 'Marcar impressa', printing: 'Marcar pronta', ready: 'Marcar entregue' }[r.status]}</button>`;
     if (mine && r.status === 'ready') foot = `<button class="btn" data-close>Fechar</button><button class="btn btn-ok" data-act="receive">${icon('check')}Confirmar recebimento</button>`;
     const q = deliveredQty(r);
+    if (m) foot = `<button class="btn btn-plain" data-act="delrec" style="color:var(--bad);margin-right:auto">${icon('trash')}Excluir registro</button>` + foot;
     openWindow({
       title: `Solicitação ${r.code}`,
       body: `
@@ -1028,6 +1137,7 @@ const ACTIONS = {
             if (a === 'decline') { close(); ACTIONS.decline({ id: r.id }); }
             if (a === 'advance') { await act('advanceRequest', { id: r.id, to: { approved: 'printing', printing: 'ready', ready: 'delivered' }[r.status] }, 'Etapa atualizada'); close(); }
             if (a === 'receive') { await act('confirmReceipt', { id: r.id }, 'Recebimento confirmado'); close(); }
+            if (a === 'delrec') { close(); ACTIONS.deleteRecord({ kind: 'request', id: r.id }); }
           } catch {}
         });
       },
@@ -1114,14 +1224,27 @@ const ACTIONS = {
     const rows = S.data.requests.filter((r) => (f.status === 'all' || r.status === f.status) && r.createdAt >= since);
     const head = ['codigo', 'data_hora_solicitacao', 'solicitante', 'inspetor', 'numero', 'matricula', 'setor', 'turno', 'cartelas', 'selos', 'selos_aprovados', 'bobinas', 'emergencial', 'justificativa', 'status', 'motivo', 'decidida_em', 'decidida_por', 'motivo_decisao', 'entregue_em'];
     const q = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
-    const csv = [head.join(';'), ...rows.map((r) => [r.code, new Date(r.createdAt).toLocaleString('pt-BR'), r.requestedByName || r.userName, r.userName, r.inspectorNumber, r.matricula, r.sector, r.shift, cardsOf(r.quantity), r.quantity, r.approvedQty ?? '', rollsFor(deliveredQty(r), s.sealsPerRoll).toFixed(2).replace('.', ','), isEmergency(r) ? 'sim' : 'não', r.justification || '', STATUS[r.status], REASONS[r.reason] || '', fmt.dt(r.decidedAt), r.decidedByName || '', r.decisionNote || '', fmt.dt(r.deliveredAt)].map(q).join(';'))].join('\n');
+    const csv = [head.join(';'), ...rows.map((r) => [r.code, new Date(r.createdAt).toLocaleString('pt-BR'), r.requestedByName || r.userName, r.userName, r.inspectorNumber, r.matricula, r.sector, shiftLabel(r.shift), cardsOf(r.quantity), r.quantity, r.approvedQty ?? '', rollsFor(deliveredQty(r), s.sealsPerRoll).toFixed(2).replace('.', ','), isEmergency(r) ? 'sim' : 'não', r.justification || '', STATUS[r.status], REASONS[r.reason] || '', fmt.dt(r.decidedAt), r.decidedByName || '', r.decisionNote || '', fmt.dt(r.deliveredAt)].map(q).join(';'))].join('\n');
     downloadOrCopy(`selos-historico-${new Date().toISOString().slice(0, 10)}.csv`, '﻿' + csv, 'text/csv');
   },
   async backup() {
     try { const r = await S.api.call('exportBackup'); downloadOrCopy(`selos-backup-${new Date().toISOString().slice(0, 10)}.json`, JSON.stringify(r.backup, null, 1), 'application/json'); } catch (e) { toast(e.message, 'err'); }
   },
 
-  newUser(d) { userForm(null, d.num); },
+  newUser(d) { userForm(null, d.num, { ownerId: d.owner }); },
+  newAdmin() { userForm({ role: 'admin', active: true }, null); },
+  newManager() { userForm({ role: 'manager', active: true }, null); },
+  openAdmin(d) { ACTIONS.openInspector(d); },
+  async deleteRecord(d) {
+    const labels = { request: 'solicitação', delivery: 'entrega', check: 'contagem' };
+    passwordAction({
+      title: `Excluir ${labels[d.kind]}`,
+      message: `Use para apagar registros de teste ou lançados por engano. ${d.kind === 'request' ? 'A entrega ligada a esta solicitação também sai do levantamento. ' : ''}O estoque estimado é recalculado e a exclusão fica na auditoria.`,
+      confirmLabel: 'Excluir registro',
+      run: (password) => S.api.call('deleteRecord', { kind: d.kind, id: d.id, password }),
+      done: 'Registro excluído',
+    });
+  },
   openInspector(d) {
     const u = S.data.users.find((x) => x.id === d.id); if (!u) return;
     const s = settings();
@@ -1130,11 +1253,13 @@ const ACTIONS = {
     const ds = S.data.allDeliveries.filter((x) => x.userId === u.id).sort((a, b) => b.at - a.at);
     const chart = e ? stockChart(e.curve, e.reprintPoint, [], 'reimpressão', e.depletionAt) : null;
     const total = ds.reduce((a, x) => a + x.quantity, 0);
+    const cks = S.data.checks.filter((c) => c.userId === u.id).sort((a, b) => b.at - a.at);
+    const team = S.data.users.filter((x) => x.ownerId === u.id && x.role === 'requester');
     openWindow({
       title: u.name, wide: true,
       body: `
         <div class="flex" style="gap:18px">${u.inspectorNumber ? sealSVG(u.inspectorNumber, 84, s.sealColor) : `<div class="avatar lg">${esc(initials(u.name))}</div>`}
-          <div style="flex:1;min-width:0"><h2 style="font-size:22px">${esc(u.name)}</h2><div class="muted">Matrícula ${esc(u.matricula)} · ${u.role === 'manager' ? 'Gestor' : 'Requerente'} · ${esc(u.sector || '—')}${u.shift ? ` · turno ${esc(u.shift)}` : ''}</div>
+          <div style="flex:1;min-width:0"><h2 style="font-size:22px">${esc(u.name)}</h2><div class="muted">Matrícula ${esc(u.matricula)} · ${roleLabel(u.role)} · ${esc(u.sector || '—')}${shiftLabel(u.shift) ? ` · ${esc(shiftLabel(u.shift))}` : ''}${u.role === 'requester' && isManager() ? ` · ${esc(teamName(u))}` : ''}</div>
           <div class="flex" style="margin-top:6px">${e ? levelPill(e.level) : ''}${u.active === false ? '<span class="pill cancelled">Inativo</span>' : '<span class="pill delivered">Ativo</span>'}${u.locked ? '<span class="pill declined">Bloqueado por tentativas</span>' : ''}${u.mustChangePassword ? '<span class="pill pending">Senha provisória</span>' : ''}</div></div></div>
         ${e ? `<div class="grid grid-4" style="gap:10px">
           <div class="kpi"><span class="k-label">Estoque agora</span><span class="k-value" style="font-size:24px">${fmt.n(e.stock)}</span><span class="k-foot">${fmt.n(e.rate)} selos/dia útil</span></div>
@@ -1148,9 +1273,12 @@ const ACTIONS = {
           <button class="btn btn-sm" data-u="reset">${icon('key')}Redefinir senha</button>
           <button class="btn btn-sm" data-u="setpw">${icon('key')}Definir senha</button>
           ${e ? `<button class="btn btn-sm" data-u="deliv">${icon('box')}Registrar entrega</button><button class="btn btn-sm" data-u="count">${icon('counter')}Registrar contagem</button><button class="btn btn-sm" data-u="req">${icon('plus')}Pedido em nome</button>` : ''}
+          ${u.role === 'admin' && isManager() ? `<button class="btn btn-sm btn-tint" data-u="newinsp">${icon('plus')}Inspetor no time</button>` : ''}
           ${u.id !== S.data.user.id ? `<button class="btn btn-sm" data-u="toggle">${u.active === false ? 'Reativar' : 'Desativar'}</button><button class="btn btn-sm btn-danger" data-u="delete">${icon('trash')}Excluir</button>` : ''}
         </div>
-        ${ds.length ? `<div class="list-head" style="padding:0">Levantamento de entregas</div><div class="list" style="box-shadow:none;border:1px solid var(--sep)">${ds.slice(0, 8).map((x) => `<div class="row"><div class="grow"><div class="t1">${fmtCards(x.quantity)}</div><div class="t2">${fmt.dt(x.at)} · ${fmt.n(x.quantity)} selos · ${x.requestId ? 'pelo fluxo' : 'registro manual'}${x.note ? ` · ${esc(x.note)}` : ''}</div></div></div>`).join('')}</div>` : ''}
+        ${ds.length ? `<div class="list-head" style="padding:0">Levantamento de entregas</div><div class="list" style="box-shadow:none;border:1px solid var(--sep)">${ds.slice(0, 8).map((x) => `<div class="row"><div class="grow"><div class="t1">${fmtCards(x.quantity)}</div><div class="t2">${fmt.dt(x.at)} · ${fmt.n(x.quantity)} selos · ${x.requestId ? 'pelo fluxo' : 'registro manual'}${x.note ? ` · ${esc(x.note)}` : ''}</div></div>${!String(x.id).startsWith('r-') ? `<button class="btn btn-icon btn-sm" data-u="deldeliv" data-id="${x.id}" aria-label="Excluir entrega" title="Excluir registro">${icon('trash')}</button>` : ''}</div>`).join('')}</div>` : ''}
+        ${cks.length ? `<div class="list-head" style="padding:0">Contagens de estoque</div><div class="list" style="box-shadow:none;border:1px solid var(--sep)">${cks.slice(0, 6).map((c) => `<div class="row"><div class="grow"><div class="t1">${fmt.n(c.count)} selos</div><div class="t2">${fmt.dt(c.at)}${c.note ? ` · ${esc(c.note)}` : ''}</div></div><button class="btn btn-icon btn-sm" data-u="delcheck" data-id="${c.id}" aria-label="Excluir contagem" title="Excluir registro">${icon('trash')}</button></div>`).join('')}</div>` : ''}
+        ${u.role === 'admin' && team.length ? `<div class="list-head" style="padding:0">Time de inspeção (${team.length})</div><div class="list" style="box-shadow:none;border:1px solid var(--sep)">${team.map((x) => `<button class="row indent" data-u="goto" data-id="${x.id}">${miniSeal(x.inspectorNumber)}<div class="grow"><div class="t1">${esc(x.name)}</div><div class="t2">mat. ${esc(x.matricula)}${shiftLabel(x.shift) ? ` · ${esc(shiftLabel(x.shift))}` : ''}</div></div>${icon('chevron', 'chev')}</button>`).join('')}</div>` : ''}
         ${reqs.length ? `<div class="list-head" style="padding:0">Solicitações (${reqs.length})</div><div class="list" style="box-shadow:none;border:1px solid var(--sep)">${reqs.slice(0, 8).map((r) => requestRow(r)).join('')}</div>` : ''}`,
       onMount(win, close) {
         if (chart) bindChart(win, chart);
@@ -1161,6 +1289,10 @@ const ACTIONS = {
           if (a === 'count') { close(); ACTIONS.stockCheck({ uid: u.id }); }
           if (a === 'deliv') { close(); ACTIONS.newDelivery({ uid: u.id }); }
           if (a === 'req') { close(); requestOnBehalf(u); }
+          if (a === 'newinsp') { close(); userForm(null, null, { ownerId: u.id }); }
+          if (a === 'goto') { close(); ACTIONS.openInspector({ id: b.dataset.id }); }
+          if (a === 'deldeliv') { close(); ACTIONS.deleteRecord({ kind: 'delivery', id: b.dataset.id }); }
+          if (a === 'delcheck') { close(); ACTIONS.deleteRecord({ kind: 'check', id: b.dataset.id }); }
           if (a === 'reset') {
             if (!(await confirmWindow({ title: 'Redefinir senha', message: `Gerar uma senha provisória para ${esc(u.name)}? A senha atual para de funcionar e o inspetor sai de todos os aparelhos.`, confirmLabel: 'Gerar senha' }))) return;
             try { const r = await act('resetPassword', { id: u.id }); close(); showTempPassword(u, r.tempPassword); } catch {}
@@ -1168,8 +1300,14 @@ const ACTIONS = {
           if (a === 'setpw') { close(); setPasswordForm(u); }
           if (a === 'toggle') { try { await act('saveUser', { ...u, active: u.active === false }, u.active === false ? 'Cadastro reativado' : 'Cadastro desativado'); close(); } catch {} }
           if (a === 'delete') {
-            if (!(await confirmWindow({ title: 'Excluir cadastro', message: `O acesso de <b>${esc(u.name)}</b> será removido e pedidos pendentes serão cancelados. O histórico de solicitações e entregas continua disponível.`, confirmLabel: 'Excluir definitivamente', danger: true, typeToConfirm: u.matricula }))) return;
-            try { await act('deleteUser', { id: u.id }, 'Cadastro excluído'); close(); } catch {}
+            close();
+            passwordAction({
+              title: `Excluir ${roleLabel(u.role)}`,
+              message: `O acesso de <b>${esc(u.name)}</b> será removido e pedidos pendentes serão cancelados. O histórico de solicitações e entregas continua disponível.${u.role === 'admin' && team.length ? ` Os ${team.length} inspetores do time passam para você.` : ''}`,
+              confirmLabel: 'Excluir cadastro',
+              run: (password) => S.api.call('deleteUser', { id: u.id, password }),
+              done: 'Cadastro excluído',
+            });
           }
         });
       },
@@ -1210,39 +1348,84 @@ function setPasswordForm(u) {
   });
 }
 
-function userForm(u, num) {
-  const isNew = !u;
-  u = u || { role: 'requester', inspectorNumber: num ? String(num) : '', active: true };
+// Confirmação de ações destrutivas com a senha de login de quem está usando o app
+function passwordAction({ title, message, confirmLabel, run, done }) {
   openWindow({
-    title: isNew ? 'Novo cadastro' : `Editar · ${u.name}`,
+    title,
+    body: `<div class="notice warn">${icon('alert')}<span>${message}</span></div>
+      <div class="field"><label for="pa-p">Sua senha de login</label><input class="input" id="pa-p" type="password" autocomplete="current-password" required><span class="hint">Para confirmar, digite a senha que você usa para entrar no app.</span></div>
+      <div class="error-text" id="pa-e" role="alert"></div>`,
+    foot: `<button class="btn" data-close>Cancelar</button><button class="btn btn-danger-solid" id="pa-ok">${icon('trash')}${esc(confirmLabel)}</button>`,
+    onMount(win, close) {
+      const inp = $('#pa-p', win); setTimeout(() => inp.focus(), 50);
+      const go = async () => {
+        const btn = $('#pa-ok', win);
+        if (!inp.value) { $('#pa-e', win).textContent = 'Digite sua senha.'; return; }
+        btn.disabled = true; $('#pa-e', win).textContent = '';
+        try { await run(inp.value); await refresh(); close(); renderSoft(); toast(done); }
+        catch (e) { $('#pa-e', win).textContent = e.message; btn.disabled = false; inp.select(); }
+      };
+      $('#pa-ok', win).onclick = go;
+      inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); });
+    },
+  });
+}
+
+function userForm(u, num, opts = {}) {
+  const isNew = !u || !u.id;
+  u = u || { role: 'requester', inspectorNumber: num ? String(num) : '', active: true };
+  if (isNew && num && !u.inspectorNumber) u.inspectorNumber = String(num);
+  if (isNew && opts.ownerId) u.ownerId = opts.ownerId;
+  const self = u.id === S.data.user.id;
+  // gestor escolhe o nível de acesso; ADM só cadastra inspetores no próprio time
+  const roles = isManager() && !self ? [['requester', 'Inspetor'], ['admin', 'ADM'], ['manager', 'Gestor']] : [];
+  const owners = isManager() ? [...S.data.users.filter((x) => x.role === 'manager').map((x) => [x.id, `Gestor · ${x.name} (direto)`]), ...admins().map((x) => [x.id, `ADM · ${x.name}`])] : [];
+  const ownerVal = u.ownerId || S.data.user.id;
+  const shiftVal = shiftLabel(u.shift);
+  const shiftOpts = ['', ...SHIFTS, ...(shiftVal && !SHIFTS.includes(shiftVal) ? [shiftVal] : [])];
+  const titleNew = { requester: 'Novo inspetor', admin: 'Novo ADM', manager: 'Novo gestor' }[u.role] || 'Novo cadastro';
+  openWindow({
+    title: isNew ? titleNew : `Editar · ${u.name}`,
     body: `
-      <div class="segmented"><button type="button" data-r="requester" aria-pressed="${u.role !== 'manager'}">Requerente (inspetor)</button><button type="button" data-r="manager" aria-pressed="${u.role === 'manager'}">Gestor</button></div>
+      ${roles.length ? `<div class="segmented">${roles.map(([k, l]) => `<button type="button" data-r="${k}" aria-pressed="${u.role === k}">${l}</button>`).join('')}</div>` : ''}
+      <div class="hint" id="uf-rh"></div>
       <div class="grid grid-2" style="gap:12px">
-        <div class="field"><label for="uf-num">Número do inspetor</label><input class="input" id="uf-num" inputmode="numeric" value="${esc(u.inspectorNumber || '')}"><span class="hint">Aparece no centro do selo.</span></div>
+        <div class="field" id="uf-numf"><label for="uf-num">Número do inspetor</label><input class="input" id="uf-num" inputmode="numeric" value="${esc(u.inspectorNumber || '')}"><span class="hint">Aparece no centro do selo.</span></div>
         <div class="field"><label for="uf-mat">Matrícula (login)</label><input class="input" id="uf-mat" value="${esc(u.matricula || '')}" autocapitalize="none" autocomplete="off"></div>
       </div>
       <div class="field"><label for="uf-name">Nome completo</label><input class="input" id="uf-name" value="${esc(u.name || '')}" autocomplete="off"></div>
       <div class="grid grid-2" style="gap:12px">
         <div class="field"><label for="uf-sec">Setor / linha</label><input class="input" id="uf-sec" value="${esc(u.sector || '')}" list="uf-secs"><datalist id="uf-secs">${[...new Set(S.data.users.map((x) => x.sector).filter(Boolean))].map((x) => `<option value="${esc(x)}">`).join('')}</datalist></div>
-        <div class="field"><label for="uf-shift">Turno</label><select class="input" id="uf-shift">${['A', 'B', 'C', 'ADM'].map((t) => `<option ${u.shift === t ? 'selected' : ''}>${t}</option>`).join('')}</select></div>
+        <div class="field"><label for="uf-shift">Turno</label><select class="input" id="uf-shift">${shiftOpts.map((t) => `<option value="${esc(t)}" ${shiftVal === t ? 'selected' : ''}>${t ? esc(t) : 'Sem turno'}</option>`).join('')}</select></div>
       </div>
+      ${owners.length ? `<div class="field" id="uf-ownf"><label for="uf-own">Responsável (time)</label><select class="input" id="uf-own">${owners.map(([id, l]) => `<option value="${id}" ${ownerVal === id ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select><span class="hint">O ADM responsável vê e gere este inspetor. Você continua vendo todos.</span></div>` : ''}
+      ${isAdmin() && isNew ? `<div class="notice info small">${icon('info')}<span>O inspetor entra no seu time. Só você e o gestor conseguem ver e gerir este cadastro.</span></div>` : ''}
       <div class="field"><label for="uf-pw">${isNew ? 'Senha' : 'Nova senha (opcional)'}</label><input class="input" id="uf-pw" type="text" autocomplete="off" placeholder="${isNew ? 'Deixe em branco para gerar uma provisória' : 'Deixe em branco para manter a atual'}"><span class="hint">Pelo menos 6 caracteres, com letras e números. Nenhum e-mail é necessário.</span></div>
       <label class="flex between" style="cursor:pointer"><span>Pedir troca de senha no primeiro acesso</span><span class="switch"><input type="checkbox" id="uf-rc" checked><span></span></span></label>
       <div class="field" id="uf-prev" style="justify-items:center"></div>
       <div class="error-text" id="uf-e"></div>`,
     foot: `<button class="btn" data-close>Cancelar</button><button class="btn btn-primary" id="uf-ok">${isNew ? 'Cadastrar' : 'Salvar'}</button>`,
     onMount(win, close) {
-      let role = u.role;
-      const prev = () => { $('#uf-prev', win).innerHTML = role === 'manager' && !$('#uf-num', win).value ? '' : sealSVG($('#uf-num', win).value || '—', 90, settings().sealColor); };
-      $('#uf-num', win).addEventListener('input', prev); prev();
-      win.addEventListener('click', (ev) => { const b = ev.target.closest('[data-r]'); if (b) { role = b.dataset.r; $$('[data-r]', win).forEach((x) => x.setAttribute('aria-pressed', x === b)); prev(); } });
+      let role = u.role || 'requester';
+      const hints = { requester: 'Inspetor: pede selos pelo app e acompanha o próprio estoque.', admin: 'ADM: cadastra e gere apenas os inspetores que ele mesmo adicionar. Não cria outros ADMs.', manager: 'Gestor: acesso total, vê todos os ADMs e times.' };
+      const sync = () => {
+        $('#uf-rh', win).textContent = isManager() ? hints[role] : '';
+        $('#uf-numf', win).style.display = role === 'requester' ? '' : 'none';
+        const of = $('#uf-ownf', win); if (of) of.style.display = role === 'requester' ? '' : 'none';
+        $('#uf-prev', win).innerHTML = role === 'requester' ? sealSVG($('#uf-num', win).value || '—', 90, settings().sealColor) : '';
+      };
+      $('#uf-num', win).addEventListener('input', sync); sync();
+      win.addEventListener('click', (ev) => { const b = ev.target.closest('[data-r]'); if (b) { role = b.dataset.r; $$('[data-r]', win).forEach((x) => x.setAttribute('aria-pressed', x === b)); sync(); } });
       $('#uf-ok', win).onclick = async () => {
+        const btn = $('#uf-ok', win); btn.disabled = true;
         try {
           const pw = $('#uf-pw', win).value;
-          const r = await S.api.call('saveUser', { id: u.id, name: $('#uf-name', win).value, matricula: $('#uf-mat', win).value, inspectorNumber: $('#uf-num', win).value, sector: $('#uf-sec', win).value, shift: $('#uf-shift', win).value, role, active: u.active !== false, password: pw || undefined, requireChange: $('#uf-rc', win).checked });
+          const payload = { id: u.id, name: $('#uf-name', win).value, matricula: $('#uf-mat', win).value, inspectorNumber: role === 'requester' ? $('#uf-num', win).value : '', sector: $('#uf-sec', win).value, shift: $('#uf-shift', win).value, role, active: u.active !== false, password: pw || undefined, requireChange: $('#uf-rc', win).checked };
+          if (isManager() && role === 'requester' && $('#uf-own', win)) payload.ownerId = $('#uf-own', win).value;
+          const r = await S.api.call('saveUser', payload);
           await refresh(); close(); renderSoft();
           if (r.tempPassword) showTempPassword(r.user, r.tempPassword); else toast(isNew ? 'Cadastro criado com a senha definida' : 'Cadastro atualizado');
-        } catch (e) { $('#uf-e', win).textContent = e.message; }
+        } catch (e) { $('#uf-e', win).textContent = e.message; btn.disabled = false; }
       };
     },
   });

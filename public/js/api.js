@@ -11,7 +11,7 @@ const store = {
 class ApiError extends Error { constructor(msg, status) { super(msg); this.status = status; } }
 
 function localRepo() {
-  const KEY = 'selos.demo.db.v2';
+  const KEY = 'selos.demo.db.v3';
   let mem = {};
   try { mem = JSON.parse(store.get(KEY) || '{}'); } catch { mem = {}; }
   let timer = null;

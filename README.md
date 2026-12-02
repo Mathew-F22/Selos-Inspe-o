@@ -21,14 +21,25 @@ Sistema para os colaboradores pedirem selos de inspeção (adesivo verde redondo
 - Avisos: aprovado ou recusado, com o motivo escrito pelo gestor
 - Acompanhamento (Enviada → Aprovada → Impressão → Pronta → Entregue), confirmação de recebimento, contagem de estoque, calculadora
 
-**Manager (gestor)**
+**ADM**
+- Cadastra inspetores, que entram automaticamente no time dele
+- Vê e gere **só o próprio time**: aprovações, produção, levantamento, contagens, senhas e exclusões
+- Não cria outros ADMs, não vê outros times e não altera Parâmetros nem Auditoria
+- Calculadora com a divisão de bobinas entre os inspetores do time
+
+**Gestor (acesso total)**
+- Vê todas as pessoas, agrupadas por time (cada ADM e "Direto com o gestor"), e faz tudo o que o ADM faz
+- Aba **ADMs**: cria, edita e exclui ADMs e gestores, vê o time de cada ADM e move inspetores entre times. Ao excluir um ADM, o time passa para o gestor
+
 - Painel: pendências, bobinas no workflow, bobinas necessárias, entregas do mês, previsão semanal, quem está na margem e reimpressões dos próximos 14 dias
 - Aprovações: emergenciais primeiro com a justificativa, aprovar, ajustar, recusar com motivo (vira aviso para o inspetor), aprovação em lote
 - Produção: ordem de impressão em cartelas e bobinas, etapas até a entrega (a entrega entra no levantamento sozinha)
 - **Levantamento de entregas** por colaborador: total entregue em cartelas, selos e bobinas, e registro de entregas feitas fora do sistema
 - Histórico com data e hora, solicitante, emergencial, decisão, filtros e CSV
-- Inspetores: cadastro com número, nome, matrícula e senha; redefinir ou definir senha; excluir; mapa de números
+- Inspetores: cadastro com número, nome, matrícula, turno (1º, 2º ou 3º Turno), time e senha; redefinir ou definir senha; excluir; mapa de números
+- **Exclusão de registros** de teste ou errados (pedidos, entregas e contagens), sempre confirmada com a senha de login de quem está excluindo
 - **Calculadora** de cenários (inspetores, takt, tempo de operação, rodízio, postos por dia, período, cartela, bobina, margem)
+- **Distribuir bobinas:** informe quantas bobinas há em mãos e o app divide em cartelas por inspetor (por consumo, partes iguais ou menor estoque primeiro), com a cobertura em dias antes e depois
 - Parâmetros (incluindo a margem de segurança em dias, selos ou % da bobina), backup em JSON e auditoria
 
 ## Cálculos

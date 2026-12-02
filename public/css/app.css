@@ -425,3 +425,9 @@ table.data td.r, table.data th.r { text-align: right; }
 .sheet-grid > div { min-width: 0; }
 .sheet-grid svg { width: 100%; height: auto; display: block; }
 .print-seal svg { width: 100%; height: 100%; display: block; }
+
+/* Inspetores agrupados por time (visão do gestor) */
+table.data tr.group-row td { background: var(--surface-2); cursor: default; padding-top: 12px; padding-bottom: 12px; }
+table.data tr.group-row:hover td { background: var(--surface-2); }
+table.data tbody + tbody tr.group-row td { border-top: 8px solid var(--bg); }
+table.data tr.dist-total td { background: var(--surface-2); border-top: 2px solid var(--line, #d0d7e0); }

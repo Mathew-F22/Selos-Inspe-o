@@ -1,7 +1,7 @@
 // Camada de dados no Firebase (Auth + Firestore), para hospedar o app como site estático (GitHub Pages).
 // As regras de negócio continuam em core/service.js: o app mantém uma cópia local dos documentos que o
 // usuário pode ler (sincronizada em tempo real) e cada ação grava no Firestore só o que mudou.
-import { createService, AppError, DEFAULT_SETTINGS, randomId, validatePassword, tempPassword } from './core/service.js';
+import { createService, AppError, DEFAULT_SETTINGS, randomId, validatePassword, tempPassword, MANAGERS_INBOX } from './core/service.js';
 
 const SDK = 'https://www.gstatic.com/firebasejs/10.14.1';
 const DAY = 86400000;
@@ -76,7 +76,13 @@ export async function createFirebaseApi(config) {
 
   let me = null; // { uid, userId, role, email }
   const currentUser = () => (me ? repo.get('users', me.userId) : null);
-  const service = createService(repo, { resolveUser: currentUser, hashPasswords: false });
+  // confirmação de ações destrutivas: confere a senha de login no Firebase Auth
+  async function checkPassword(_u, password) {
+    const fu = auth.currentUser; if (!fu || !password) return false;
+    try { await A.reauthenticateWithCredential(fu, A.EmailAuthProvider.credential(fu.email, password)); return true; }
+    catch (e) { const c = e?.code || ''; if (c.includes('too-many-requests') || c.includes('network-request-failed')) throw authMessage(e); return false; }
+  }
+  const service = createService(repo, { resolveUser: currentUser, hashPasswords: false, checkPassword });
 
   // ---------- sincronização em tempo real ----------
   let unsubs = [];
@@ -88,25 +94,36 @@ export async function createFirebaseApi(config) {
   function stopSync() { unsubs.forEach((u) => u()); unsubs = []; for (const k of Object.keys(base)) delete base[k]; ready = null; }
   function startSync() {
     stopSync();
-    const isM = me.role === 'manager';
     const since = Date.now() - HISTORY_DAYS * DAY;
     const Q = (c, ...cs) => F.query(F.collection(db, c), ...cs);
     const mine = (c) => Q(c, F.where('userId', '==', me.userId));
-    const sources = [
-      ['users', Q('users')], ['settings', Q('settings')], ['meta', Q('meta')],
-      ['requests', isM ? Q('requests', F.where('createdAt', '>=', since)) : mine('requests')],
-      ['deliveries', isM ? Q('deliveries', F.where('at', '>=', since)) : mine('deliveries')],
-      ['checks', isM ? Q('checks', F.where('at', '>=', since)) : mine('checks')],
-      ['notifications', mine('notifications')],
-    ];
-    if (isM) sources.push(['audit', Q('audit', F.orderBy('at', 'desc'), F.limit(300))]);
+    const team = (c) => Q(c, F.where('teamId', '==', me.userId));
+    // gestor: tudo · ADM: ele mesmo e o próprio time · inspetor: só o que é dele
+    const sources = [['settings', Q('settings')], ['meta', Q('meta')], ['notifications', mine('notifications')]];
+    if (me.role === 'manager') {
+      sources.push(['users', Q('users')],
+        ['requests', Q('requests', F.where('createdAt', '>=', since))],
+        ['deliveries', Q('deliveries', F.where('at', '>=', since))],
+        ['checks', Q('checks', F.where('at', '>=', since))],
+        ['notifications', Q('notifications', F.where('userId', '==', MANAGERS_INBOX))],
+        ['audit', Q('audit', F.orderBy('at', 'desc'), F.limit(300))]);
+    } else if (me.role === 'admin') {
+      sources.push(['users', F.doc(db, 'users', me.userId)], ['users', Q('users', F.where('ownerId', '==', me.userId))],
+        ['requests', team('requests')], ['deliveries', team('deliveries')], ['checks', team('checks')]);
+    } else {
+      sources.push(['users', F.doc(db, 'users', me.userId)], ['requests', mine('requests')], ['deliveries', mine('deliveries')], ['checks', mine('checks')]);
+    }
     // espera a resposta do servidor; sem internet, segue com a cópia do aparelho depois de alguns segundos
     ready = Promise.all(sources.map(([c, q]) => new Promise((resolve, reject) => {
       let first = true, timer = null;
       const done = () => { if (first) { first = false; clearTimeout(timer); resolve(); } };
       unsubs.push(F.onSnapshot(q, { includeMetadataChanges: true }, (snap) => {
         let changed = false;
-        snap.docChanges().forEach((ch) => { changed = true; if (ch.type === 'removed') col(c).delete(ch.doc.id); else col(c).set(ch.doc.id, ch.doc.data()); });
+        if (typeof snap.docChanges !== 'function') { // documento único
+          const before = JSON.stringify(col(c).get(snap.id) ?? null);
+          if (snap.exists()) col(c).set(snap.id, snap.data()); else col(c).delete(snap.id);
+          changed = before !== JSON.stringify(col(c).get(snap.id) ?? null);
+        } else snap.docChanges().forEach((ch) => { changed = true; if (ch.type === 'removed') col(c).delete(ch.doc.id); else col(c).set(ch.doc.id, ch.doc.data()); });
         if (first) { if (!snap.metadata.fromCache) done(); else if (!timer) timer = setTimeout(done, 5000); }
         else if (changed) emitChange();
       }, (err) => { if (first) { first = false; clearTimeout(timer); reject(err); } }));
@@ -176,7 +193,29 @@ export async function createFirebaseApi(config) {
     if (u.authUid && u.authUid !== acc.uid) repo.del('members', u.authUid);
     u.authUid = acc.uid; u.authEmail = acc.email;
     repo.put('members', { id: acc.uid, userId: u.id, role: u.role });
-    repo.put('logins', { id: u.matricula, email: acc.email });
+    repo.put('logins', { id: u.matricula, email: acc.email, userId: u.id });
+  }
+  // matrícula e número do inspetor são únicos no sistema todo, mas o ADM só enxerga o próprio time:
+  // a conferência usa os índices logins/{matrícula} e numbers/{número}
+  async function checkUnique(p) {
+    const matricula = String(p.matricula || '').trim();
+    const prev = p.id ? repo.get('users', p.id) : null;
+    if (/^[A-Za-z0-9._-]{3,20}$/.test(matricula) && (!prev || prev.matricula !== matricula)) {
+      const s = await F.getDoc(F.doc(db, 'logins', matricula)).catch((e) => { throw authMessage(e); });
+      if (s.exists() && s.data().userId !== p.id) throw new ApiError('Já existe um cadastro com esta matrícula.', 400);
+    }
+    const num = String(p.inspectorNumber || '').trim();
+    const isReq = me.role === 'admin' || (p.role || 'requester') === 'requester';
+    if (isReq && /^\d{1,5}$/.test(num) && (!prev || prev.inspectorNumber !== num)) {
+      const s = await F.getDoc(F.doc(db, 'numbers', num)).catch((e) => { throw authMessage(e); });
+      if (s.exists() && s.data().userId !== p.id) throw new ApiError(`O número ${num} já pertence a outro inspetor.`, 400);
+    }
+  }
+  function syncNumber(prev, u) {
+    const oldN = prev && prev.role === 'requester' ? prev.inspectorNumber : null;
+    const newN = u && u.role === 'requester' ? u.inspectorNumber : null;
+    if (oldN && oldN !== newN) repo.del('numbers', oldN);
+    if (newN && newN !== oldN) repo.put('numbers', { id: newN, userId: u.id });
   }
 
   const special = {
@@ -200,13 +239,15 @@ export async function createFirebaseApi(config) {
         return { user: u };
       });
     },
-    saveUser: (p) => {
+    saveUser: async (p) => {
+      await checkUnique(p);
       const prev = p.id ? repo.get('users', p.id) : null;
       return run('saveUser', p, async (res) => {
         const u = repo.get('users', res.user.id);
         if (!prev || p.password) await bindAccount(u, p.password || res.tempPassword);
-        else repo.put('members', { id: u.authUid, userId: u.id, role: u.role });
-        if (prev && prev.matricula !== u.matricula) { repo.del('logins', prev.matricula); if (u.authEmail) repo.put('logins', { id: u.matricula, email: u.authEmail }); }
+        else if (u.authUid && prev.role !== u.role) repo.put('members', { id: u.authUid, userId: u.id, role: u.role });
+        if (prev && prev.matricula !== u.matricula) { repo.del('logins', prev.matricula); if (u.authEmail) repo.put('logins', { id: u.matricula, email: u.authEmail, userId: u.id }); }
+        syncNumber(prev, u);
         repo.put('users', u);
       });
     },
@@ -214,7 +255,7 @@ export async function createFirebaseApi(config) {
     setPassword: (p) => run('setPassword', p, async () => { const u = repo.get('users', p.id); await bindAccount(u, p.password); repo.put('users', u); }),
     deleteUser: (p) => {
       const u = repo.get('users', p.id);
-      return run('deleteUser', p, async () => { if (u?.authUid) repo.del('members', u.authUid); if (u?.matricula) repo.del('logins', u.matricula); });
+      return run('deleteUser', p, async () => { if (u?.authUid) repo.del('members', u.authUid); if (u?.matricula) repo.del('logins', u.matricula); syncNumber(u, null); });
     },
   };
 
@@ -226,6 +267,19 @@ export async function createFirebaseApi(config) {
     await startSync();
     const u = currentUser();
     if (!u || u.active === false) { stopSync(); me = null; await A.signOut(auth).catch(() => {}); throw new ApiError('Acesso desativado. Procure o gestor.', 401); }
+    if (me.role === 'manager') upgradeData().catch(() => {});
+  }
+  // cadastros feitos antes da hierarquia: cria os índices de matrícula e número usados pelos ADMs
+  const SCHEMA = 2;
+  async function upgradeData() {
+    if ((col('meta').get('schema')?.v || 0) >= SCHEMA) return;
+    const b = F.writeBatch(db);
+    for (const u of col('users').values()) {
+      if (u.matricula && u.authEmail) b.set(F.doc(db, 'logins', u.matricula), { id: u.matricula, email: u.authEmail, userId: u.id });
+      if (u.role === 'requester' && u.inspectorNumber) b.set(F.doc(db, 'numbers', String(u.inspectorNumber)), { id: String(u.inspectorNumber), userId: u.id });
+    }
+    b.set(F.doc(db, 'meta', 'schema'), { id: 'schema', v: SCHEMA });
+    await b.commit();
   }
 
   // sessão salva no aparelho
@@ -253,8 +307,9 @@ export async function createFirebaseApi(config) {
       const b = F.writeBatch(db);
       b.set(F.doc(db, 'config', 'setup'), { by: uid, at: now });
       b.set(F.doc(db, 'members', uid), { id: uid, userId: id, role: 'manager' });
-      b.set(F.doc(db, 'logins', matricula), { id: matricula, email });
-      b.set(F.doc(db, 'users', id), { id, name, matricula, role: 'manager', inspectorNumber: null, sector: 'Qualidade', shift: 'ADM', active: true, createdAt: now, mustChangePassword: false, authUid: uid, authEmail: email, dailyUseHint: null });
+      b.set(F.doc(db, 'logins', matricula), { id: matricula, email, userId: id });
+      b.set(F.doc(db, 'meta', 'schema'), { id: 'schema', v: SCHEMA });
+      b.set(F.doc(db, 'users', id), { id, name, matricula, role: 'manager', inspectorNumber: null, sector: 'Qualidade', shift: '', active: true, createdAt: now, mustChangePassword: false, authUid: uid, authEmail: email, dailyUseHint: null });
       b.set(F.doc(db, 'settings', 'main'), { id: 'main', ...DEFAULT_SETTINGS });
       const aid = randomId(8);
       b.set(F.doc(db, 'audit', aid), { id: aid, at: now, actorId: id, actorName: name, action: 'Sistema configurado', detail: `Primeiro gestor: ${name} · matrícula ${matricula}` });

@@ -11,6 +11,10 @@ export const REASONS = {
   replenish: 'Reposição (margem de segurança atingida)', new: 'Novo inspetor', damaged: 'Selos danificados ou perdidos',
   line: 'Mudança de linha/posto', volume: 'Aumento de produção / hora extra', audit: 'Auditoria / lote especial',
 };
+export const ROLES = ['manager', 'admin', 'requester'];
+export const ROLE_LABEL = { manager: 'Gestor', admin: 'ADM', requester: 'Inspetor' };
+export const SHIFTS = ['1º Turno', '2º Turno', '3º Turno'];
+export const MANAGERS_INBOX = 'role:manager';
 export const DEFAULT_SETTINGS = {
   // modelo de consumo
   taktPerHour: 240, opTimeSec: 15, rotationHours: 1, postsMin: 1, postsMax: 3, postsAvg: 2, sealsPerProduct: 1,
@@ -59,7 +63,7 @@ export function validatePassword(p) {
   if (!/[A-Za-z]/.test(p) || !/\d/.test(p)) throw new AppError('Use letras e números na senha.');
 }
 
-export function createService(repo, { now = () => Date.now(), resolveUser = null, hashPasswords = true } = {}) {
+export function createService(repo, { now = () => Date.now(), resolveUser = null, hashPasswords = true, checkPassword = null } = {}) {
   // resolveUser: no modo Firebase o login é feito pelo Firebase Auth e o usuário atual vem daqui
   const mkHash = hashPasswords ? hashPassword : async () => null;
   const settings = () => ({ ...DEFAULT_SETTINGS, ...(repo.get('settings', 'main') || {}) });
@@ -70,7 +74,17 @@ export function createService(repo, { now = () => Date.now(), resolveUser = null
   function notify(userId, text, requestId, extra = {}) {
     repo.put('notifications', { id: randomId(8), userId, text, requestId: requestId || null, at: now(), read: false, ...extra });
   }
-  const managers = () => repo.all('users').filter((u) => u.role === 'manager' && u.active !== false);
+  // Hierarquia: gestor (tudo) > ADM (só o time que cadastrou) > inspetor (só o que é dele)
+  const isStaff = (u) => u.role === 'manager' || u.role === 'admin';
+  // avisos para os gestores vão para um destinatário comum; o ADM responsável recebe o dele
+  function notifyStaff(actor, target, text, requestId, extra) {
+    if (actor.role !== 'manager') notify(MANAGERS_INBOX, text, requestId, extra);
+    if (target.ownerRole === 'admin' && target.ownerId && target.ownerId !== actor.id) notify(target.ownerId, text, requestId, extra);
+  }
+  async function confirmPassword(user, password) {
+    const ok = checkPassword ? await checkPassword(user, password || '') : await verifyPassword(password || '', user.passwordHash);
+    if (!ok) throw new AppError('Senha incorreta. Digite a senha que você usa para entrar.', 400);
+  }
   const deliveriesAll = () => mergeDeliveries(repo.all('requests'), repo.all('deliveries'));
   const estimateFor = (u) => estimateStock(u.id, deliveriesAll(), repo.all('checks'), settings(), now(), u.dailyUseHint || null);
 
@@ -90,7 +104,19 @@ export function createService(repo, { now = () => Date.now(), resolveUser = null
     if (!u || u.active === false) throw new AppError('Acesso desativado. Procure o gestor.', 401);
     return u;
   }
-  const requireManager = (u) => { if (u.role !== 'manager') throw new AppError('Apenas gestores podem fazer isso.', 403); };
+  const requireManager = (u) => { if (u.role !== 'manager') throw new AppError('Apenas o gestor pode fazer isso.', 403); };
+  const requireStaff = (u) => { if (!isStaff(u)) throw new AppError('Apenas gestores e ADMs podem fazer isso.', 403); };
+  // pode gerir este colaborador? (gestor: todos; ADM: só quem ele cadastrou)
+  const canManage = (actor, target) => !!target && (actor.role === 'manager' || (actor.role === 'admin' && target.id !== actor.id && target.ownerId === actor.id));
+  const requireManage = (actor, target) => {
+    requireStaff(actor);
+    if (!target) throw new AppError('Colaborador não encontrado.', 404);
+    if (!canManage(actor, target)) throw new AppError('Este colaborador não faz parte do seu time.', 403);
+  };
+  // registros (pedidos, entregas, contagens) carregam o time (teamId = responsável pelo inspetor)
+  const teamOfRecord = (x) => (x.teamId !== undefined ? x.teamId : (repo.get('users', x.userId)?.ownerId ?? null));
+  const canSeeRecord = (actor, x) => actor.role === 'manager' || x.userId === actor.id || (actor.role === 'admin' && teamOfRecord(x) === actor.id);
+  const requireRecord = (actor, x) => { requireStaff(actor); if (!(actor.role === 'manager' || teamOfRecord(x) === actor.id)) throw new AppError('Este registro não é do seu time.', 403); };
   function getReq(id) { const r = repo.get('requests', id); if (!r) throw new AppError('Solicitação não encontrada.', 404); return r; }
   function pushHistory(r, user, action, note) {
     (r.history ||= []).push({ at: now(), by: user?.id || null, byName: user?.name || 'Sistema', action, note: note || '' });
@@ -98,7 +124,7 @@ export function createService(repo, { now = () => Date.now(), resolveUser = null
   // Entrega gera registro no levantamento do colaborador
   function recordDeliveryFor(r, user) {
     if (repo.all('deliveries').some((d) => d.requestId === r.id)) return;
-    repo.put('deliveries', { id: randomId(10), userId: r.userId, userName: r.userName, inspectorNumber: r.inspectorNumber, quantity: deliveredQty(r), at: r.deliveredAt || now(), requestId: r.id, requestCode: r.code, note: '', by: user.id, byName: user.name, source: 'request' });
+    repo.put('deliveries', { id: randomId(10), userId: r.userId, userName: r.userName, inspectorNumber: r.inspectorNumber, teamId: teamOfRecord(r), quantity: deliveredQty(r), at: r.deliveredAt || now(), requestId: r.id, requestCode: r.code, note: '', by: user.id, byName: user.name, source: 'request' });
   }
 
   const actions = {
@@ -133,15 +159,16 @@ export function createService(repo, { now = () => Date.now(), resolveUser = null
     },
 
     async bootstrap(user) {
-      const isM = user.role === 'manager';
-      const mine = (x) => isM || x.userId === user.id;
+      const isM = user.role === 'manager', isA = user.role === 'admin';
+      const see = (x) => canSeeRecord(user, x);
+      const users = isM ? repo.all('users') : isA ? repo.all('users').filter((u) => u.id === user.id || u.ownerId === user.id) : [user];
       return {
         user: publicUser(user), settings: settings(),
-        requests: repo.all('requests').filter(mine).sort((a, b) => b.createdAt - a.createdAt),
-        checks: repo.all('checks').filter(mine),
-        deliveries: repo.all('deliveries').filter(mine).sort((a, b) => b.at - a.at),
-        users: isM ? repo.all('users').map(publicUser) : [publicUser(user)],
-        notifications: repo.all('notifications').filter((n) => n.userId === user.id).sort((a, b) => b.at - a.at).slice(0, 60),
+        requests: repo.all('requests').filter(see).sort((a, b) => b.createdAt - a.createdAt),
+        checks: repo.all('checks').filter(see),
+        deliveries: repo.all('deliveries').filter(see).sort((a, b) => b.at - a.at),
+        users: users.map(publicUser),
+        notifications: repo.all('notifications').filter((n) => n.userId === user.id || (isM && n.userId === MANAGERS_INBOX)).sort((a, b) => b.at - a.at).slice(0, 80),
         audit: isM ? repo.all('audit').sort((a, b) => b.at - a.at).slice(0, 300) : [],
         serverTime: now(),
       };
@@ -151,7 +178,7 @@ export function createService(repo, { now = () => Date.now(), resolveUser = null
       const s = settings();
       let target = user;
       const onBehalf = p.forUserId && p.forUserId !== user.id;
-      if (onBehalf) { requireManager(user); target = repo.get('users', p.forUserId); if (!target) throw new AppError('Inspetor não encontrado.'); }
+      if (onBehalf) { target = repo.get('users', p.forUserId); requireManage(user, target); }
       if (!target.inspectorNumber) throw new AppError('Este cadastro não tem número de inspetor. Peça ao gestor para completar.');
       // pedido é feito em cartelas; a quantidade em selos é sempre múltipla da cartela
       const perCard = s.sealsPerCard || 500;
@@ -175,7 +202,7 @@ export function createService(repo, { now = () => Date.now(), resolveUser = null
       if (open.length >= 2) throw new AppError('Já existem 2 solicitações pendentes para este inspetor. Aguarde a análise do gestor.');
       const r = {
         id: randomId(10), code: nextCode(), userId: target.id, userName: target.name, matricula: target.matricula,
-        inspectorNumber: target.inspectorNumber, sector: target.sector || '', shift: target.shift || '',
+        inspectorNumber: target.inspectorNumber, sector: target.sector || '', shift: target.shift || '', teamId: target.ownerId || null,
         requestedBy: user.id, requestedByName: user.name,
         quantity: qty, cards, approvedQty: null, urgency: emergency ? 'emergency' : 'normal', extraordinary: emergency && !est.canRequest,
         justification: emergency ? justification.slice(0, 600) : '', reason,
@@ -186,14 +213,14 @@ export function createService(repo, { now = () => Date.now(), resolveUser = null
       };
       pushHistory(r, user, emergency ? 'Solicitação extraordinária criada' : 'Solicitação criada', onBehalf ? `Criada pelo gestor para ${target.name}` : justification);
       repo.put('requests', r);
-      managers().forEach((m) => m.id !== user.id && notify(m.id, `${target.name} (nº ${target.inspectorNumber}) pediu ${fmtN(qty)} selos${emergency ? ' · EMERGENCIAL' : ''}`, r.id, { kind: emergency ? 'emergency' : 'new' }));
+      notifyStaff(user, target, `${target.name} (nº ${target.inspectorNumber}) pediu ${fmtN(cards)} cartela${cards === 1 ? '' : 's'} (${fmtN(qty)} selos)${emergency ? ' · EMERGENCIAL' : ''}`, r.id, { kind: emergency ? 'emergency' : 'new' });
       audit(user, emergency ? 'Solicitação emergencial criada' : 'Solicitação criada', `${r.code} · ${fmtN(qty)} selos · nº ${target.inspectorNumber}`);
       return { request: r };
     },
 
     async cancelRequest(user, { id }) {
       const r = getReq(id);
-      if (r.userId !== user.id && user.role !== 'manager') throw new AppError('Sem permissão.', 403);
+      if (r.userId !== user.id) requireRecord(user, r);
       if (r.status !== 'pending') throw new AppError('Só é possível cancelar solicitações pendentes.');
       r.status = 'cancelled'; pushHistory(r, user, 'Cancelada'); repo.put('requests', r);
       audit(user, 'Solicitação cancelada', r.code);
@@ -201,8 +228,8 @@ export function createService(repo, { now = () => Date.now(), resolveUser = null
     },
 
     async decideRequest(user, { id, decision, quantity, note }) {
-      requireManager(user);
       const r = getReq(id);
+      requireRecord(user, r);
       if (r.status !== 'pending') throw new AppError('Esta solicitação já foi analisada.');
       const s = settings();
       if (decision === 'approve') {
@@ -225,8 +252,8 @@ export function createService(repo, { now = () => Date.now(), resolveUser = null
     },
 
     async advanceRequest(user, { id, to }) {
-      requireManager(user);
       const r = getReq(id);
+      requireRecord(user, r);
       const flow = { approved: 'printing', printing: 'ready', ready: 'delivered' };
       if (flow[r.status] !== to) throw new AppError('Etapa inválida para esta solicitação.');
       r.status = to;
@@ -252,20 +279,20 @@ export function createService(repo, { now = () => Date.now(), resolveUser = null
 
     // Levantamento: o gestor registra entregas feitas ao colaborador (fora ou dentro do fluxo)
     async recordDelivery(user, { userId, quantity, at, note }) {
-      requireManager(user);
-      const target = repo.get('users', userId); if (!target) throw new AppError('Colaborador não encontrado.');
+      const target = repo.get('users', userId);
+      requireManage(user, target);
       const q = Math.round(Number(quantity));
       if (!q || q < 1 || q > 1000000) throw new AppError('Informe a quantidade entregue.');
       const t = at ? Number(at) : now();
       if (!(t > 0) || t > now() + 60000) throw new AppError('A data da entrega não pode estar no futuro.');
-      const d = { id: randomId(10), userId: target.id, userName: target.name, inspectorNumber: target.inspectorNumber, quantity: q, at: t, requestId: null, note: String(note || '').slice(0, 200), by: user.id, byName: user.name, source: 'manual' };
+      const d = { id: randomId(10), userId: target.id, userName: target.name, inspectorNumber: target.inspectorNumber, teamId: target.ownerId || null, quantity: q, at: t, requestId: null, note: String(note || '').slice(0, 200), by: user.id, byName: user.name, source: 'manual' };
       repo.put('deliveries', d);
       audit(user, 'Entrega registrada', `${target.name} · ${fmtN(q)} selos em ${fmtD(t)}`);
       return { delivery: d };
     },
     async deleteDelivery(user, { id }) {
-      requireManager(user);
       const d = repo.get('deliveries', id); if (!d) throw new AppError('Registro não encontrado.', 404);
+      requireRecord(user, d);
       if (d.requestId) throw new AppError('Entregas geradas por uma solicitação não podem ser apagadas aqui.');
       repo.del('deliveries', id);
       audit(user, 'Entrega removida', `${d.userName} · ${fmtN(d.quantity)} selos`);
@@ -274,53 +301,74 @@ export function createService(repo, { now = () => Date.now(), resolveUser = null
 
     async addStockCheck(user, { count, note, userId }) {
       let target = user;
-      if (userId && userId !== user.id) { requireManager(user); target = repo.get('users', userId); }
+      if (userId && userId !== user.id) { target = repo.get('users', userId); requireManage(user, target); }
       const n = Math.round(Number(count));
       if (!(n >= 0) || n > 1000000) throw new AppError('Informe uma contagem válida.');
-      const c = { id: randomId(8), userId: target.id, count: n, note: String(note || '').slice(0, 200), at: now(), by: user.id };
+      const c = { id: randomId(8), userId: target.id, teamId: target.ownerId || null, count: n, note: String(note || '').slice(0, 200), at: now(), by: user.id };
       repo.put('checks', c);
       audit(user, 'Contagem de estoque', `${target.name}: ${fmtN(n)} selos`);
       return { check: c };
     },
 
     async saveUser(user, p) {
-      requireManager(user);
+      requireStaff(user);
       const name = String(p.name || '').trim();
       const matricula = String(p.matricula || '').trim();
       if (name.length < 3) throw new AppError('Informe o nome completo.');
       if (!/^[A-Za-z0-9._-]{3,20}$/.test(matricula)) throw new AppError('Matrícula deve ter de 3 a 20 letras ou números.');
-      const role = p.role === 'manager' ? 'manager' : 'requester';
-      const num = p.inspectorNumber ? String(p.inspectorNumber).trim() : '';
-      if (role === 'requester' && !/^\d{1,5}$/.test(num)) throw new AppError('Número do inspetor deve ter de 1 a 5 dígitos.');
-      const all = repo.all('users');
-      if (all.some((u) => u.matricula === matricula && u.id !== p.id)) throw new AppError('Já existe um cadastro com esta matrícula.');
-      if (num && all.some((u) => u.inspectorNumber === num && u.id !== p.id)) throw new AppError(`O número ${num} já pertence a outro inspetor.`);
       let u = p.id ? repo.get('users', p.id) : null;
       if (p.id && !u) throw new AppError('Cadastro não encontrado.', 404);
-      if (u && u.id === user.id && role !== 'manager') throw new AppError('Você não pode remover seu próprio acesso de gestor.');
+      if (u && u.id !== user.id) requireManage(user, u);
+      // ADM só cadastra inspetores, sempre no próprio time
+      let role = ROLES.includes(p.role) ? p.role : 'requester';
+      if (user.role === 'admin') role = u && u.id === user.id ? 'admin' : 'requester';
+      const num = p.inspectorNumber ? String(p.inspectorNumber).trim() : '';
+      if (role === 'requester' && !/^\d{1,5}$/.test(num)) throw new AppError('Número do inspetor deve ter de 1 a 5 dígitos.');
+      if (num && !/^\d{1,5}$/.test(num)) throw new AppError('Número do inspetor deve ter de 1 a 5 dígitos.');
+      const all = repo.all('users');
+      if (all.some((x) => x.matricula === matricula && x.id !== p.id)) throw new AppError('Já existe um cadastro com esta matrícula.');
+      if (num && all.some((x) => x.inspectorNumber === num && x.id !== p.id)) throw new AppError(`O número ${num} já pertence a outro inspetor.`);
+      if (u && u.id === user.id && role !== user.role) throw new AppError('Você não pode mudar o seu próprio nível de acesso.');
+      // responsável (dono do cadastro)
+      let owner;
+      if (user.role === 'admin') owner = user;
+      else if (role === 'requester') {
+        const wanted = p.ownerId === undefined ? (u ? u.ownerId : null) : p.ownerId;
+        owner = wanted ? repo.get('users', wanted) : null;
+        if (wanted && (!owner || !isStaff(owner))) throw new AppError('Responsável inválido.');
+        if (!owner) owner = u && u.ownerId === undefined ? null : user;
+      } else owner = u ? (repo.get('users', u.ownerId) || user) : user;
+      const ownerId = owner ? owner.id : null;
       let temp = null, created = false;
       if (!u) {
         created = true;
         const given = String(p.password || '');
         if (given) validatePassword(given); else temp = tempPassword();
-        u = { id: randomId(10), createdAt: now(), mustChangePassword: given ? p.requireChange !== false : true, passwordHash: await mkHash(given || temp) };
+        u = { id: randomId(10), createdAt: now(), createdBy: user.id, mustChangePassword: given ? p.requireChange !== false : true, passwordHash: await mkHash(given || temp) };
       } else if (p.password) {
         validatePassword(p.password);
         u.passwordHash = await mkHash(p.password); u.mustChangePassword = p.requireChange !== false; u.lockedUntil = null; u.failedAttempts = 0;
       }
+      const ownerChanged = !created && (u.ownerId || null) !== ownerId;
       Object.assign(u, {
         name, matricula, role, inspectorNumber: num || null, sector: String(p.sector || '').slice(0, 60),
-        shift: String(p.shift || '').slice(0, 10), active: p.active !== false,
+        shift: String(p.shift || '').slice(0, 20), active: p.active !== false,
+        ownerId, ownerRole: owner ? owner.role : null, ownerName: owner ? owner.name : null,
         dailyUseHint: p.dailyUseHint ? Number(p.dailyUseHint) : (u.dailyUseHint || null),
       });
       repo.put('users', u);
-      audit(user, created ? 'Cadastro criado' : 'Cadastro atualizado', `${name} · matrícula ${matricula}${num ? ` · nº ${num}` : ''}${p.password ? ' · senha definida pelo gestor' : ''}`);
-      return { user: publicUser(u), tempPassword: temp };
+      // inspetor mudou de responsável: os registros dele vão junto para o novo time
+      if (ownerChanged && role === 'requester') {
+        ['requests', 'deliveries', 'checks'].forEach((c) => repo.all(c).filter((x) => x.userId === u.id).forEach((x) => { x.teamId = ownerId; repo.put(c, x); }));
+      }
+      // ADM renomeado: atualiza o nome do responsável no time
+      if (!created && role === 'admin') repo.all('users').filter((x) => x.ownerId === u.id && x.ownerName !== name).forEach((x) => { x.ownerName = name; repo.put('users', x); });
+      audit(user, created ? 'Cadastro criado' : 'Cadastro atualizado', `${name} · ${ROLE_LABEL[role]} · matrícula ${matricula}${num ? ` · nº ${num}` : ''}${owner && role === 'requester' ? ` · time de ${owner.name}` : ''}${p.password ? ' · senha definida' : ''}`);
+      return { user: publicUser(u), tempPassword: temp, ownerChanged };
     },
 
     async resetPassword(user, { id }) {
-      requireManager(user);
-      const u = repo.get('users', id); if (!u) throw new AppError('Cadastro não encontrado.', 404);
+      const u = repo.get('users', id); requireManage(user, u);
       const temp = tempPassword();
       u.passwordHash = await mkHash(temp); u.mustChangePassword = true; u.lockedUntil = null; u.failedAttempts = 0;
       repo.put('users', u);
@@ -330,8 +378,7 @@ export function createService(repo, { now = () => Date.now(), resolveUser = null
     },
 
     async setPassword(user, { id, password, requireChange }) {
-      requireManager(user);
-      const u = repo.get('users', id); if (!u) throw new AppError('Cadastro não encontrado.', 404);
+      const u = repo.get('users', id); requireManage(user, u);
       validatePassword(password);
       u.passwordHash = await mkHash(password); u.mustChangePassword = !!requireChange; u.lockedUntil = null; u.failedAttempts = 0;
       repo.put('users', u);
@@ -340,16 +387,40 @@ export function createService(repo, { now = () => Date.now(), resolveUser = null
       return { ok: true };
     },
 
-    async deleteUser(user, { id }) {
-      requireManager(user);
+    async deleteUser(user, { id, password }) {
       if (id === user.id) throw new AppError('Você não pode excluir o próprio cadastro.');
-      const u = repo.get('users', id); if (!u) throw new AppError('Cadastro não encontrado.', 404);
+      const u = repo.get('users', id); requireManage(user, u);
+      await confirmPassword(user, password);
       repo.del('users', id);
       repo.all('sessions').filter((s) => s.userId === id).forEach((s) => repo.del('sessions', s.id));
       repo.all('requests').filter((r) => r.userId === id && r.status === 'pending').forEach((r) => {
         r.status = 'cancelled'; pushHistory(r, user, 'Cancelada', 'Cadastro do inspetor excluído'); repo.put('requests', r);
       });
-      audit(user, 'Cadastro excluído', `${u.name} · matrícula ${u.matricula}${u.inspectorNumber ? ` · nº ${u.inspectorNumber}` : ''}`);
+      // ADM excluído: o time passa para o gestor que excluiu
+      const moved = repo.all('users').filter((x) => x.ownerId === id);
+      moved.forEach((x) => {
+        Object.assign(x, { ownerId: user.id, ownerRole: user.role, ownerName: user.name }); repo.put('users', x);
+        ['requests', 'deliveries', 'checks'].forEach((c) => repo.all(c).filter((r) => r.userId === x.id).forEach((r) => { r.teamId = user.id; repo.put(c, r); }));
+      });
+      audit(user, 'Cadastro excluído', `${u.name} · ${ROLE_LABEL[u.role] || u.role} · matrícula ${u.matricula}${u.inspectorNumber ? ` · nº ${u.inspectorNumber}` : ''}${moved.length ? ` · ${moved.length} inspetor(es) passaram para ${user.name}` : ''}`);
+      return { ok: true, moved: moved.length, deleted: u };
+    },
+
+    // Exclusão de registros de teste ou errados, confirmada com a senha de login
+    async deleteRecord(user, { kind, id, password }) {
+      const map = { request: 'requests', delivery: 'deliveries', check: 'checks' };
+      const c = map[kind]; if (!c) throw new AppError('Tipo de registro inválido.');
+      const x = repo.get(c, id); if (!x) throw new AppError('Registro não encontrado.', 404);
+      requireRecord(user, x);
+      await confirmPassword(user, password);
+      repo.del(c, id);
+      let detail = '';
+      if (kind === 'request') {
+        repo.all('deliveries').filter((d) => d.requestId === id).forEach((d) => repo.del('deliveries', d.id));
+        detail = `${x.code} · ${x.userName} · ${fmtN(x.approvedQty ?? x.quantity)} selos · ${STATUS[x.status] || x.status}`;
+      } else if (kind === 'delivery') detail = `Entrega · ${x.userName} · ${fmtN(x.quantity)} selos em ${fmtD(x.at)}${x.requestCode ? ` (${x.requestCode})` : ''}`;
+      else detail = `Contagem · ${repo.get('users', x.userId)?.name || ''} · ${fmtN(x.count)} selos em ${fmtD(x.at)}`;
+      audit(user, 'Registro excluído', detail);
       return { ok: true };
     },
 
@@ -377,7 +448,7 @@ export function createService(repo, { now = () => Date.now(), resolveUser = null
     },
 
     async readNotifications(user) {
-      repo.all('notifications').filter((n) => n.userId === user.id && !n.read).forEach((n) => { n.read = true; repo.put('notifications', n); });
+      repo.all('notifications').filter((n) => (n.userId === user.id || (user.role === 'manager' && n.userId === MANAGERS_INBOX)) && !n.read).forEach((n) => { n.read = true; repo.put('notifications', n); });
       return { ok: true };
     },
 
@@ -416,7 +487,7 @@ export async function seedMinimal(repo, initialPassword = 'admin123') {
   repo.put('settings', { id: 'main', ...DEFAULT_SETTINGS });
   repo.put('users', {
     id: randomId(10), name: 'Gestor da Qualidade', matricula: 'admin', role: 'manager', inspectorNumber: null,
-    sector: 'Qualidade', shift: 'ADM', active: true, createdAt: Date.now(), mustChangePassword: true,
+    sector: 'Qualidade', shift: '', active: true, createdAt: Date.now(), mustChangePassword: true,
     passwordHash: await hashPassword(initialPassword),
   });
   return true;
@@ -576,5 +647,31 @@ export async function seedDemo(repo, nowTs = Date.now()) {
     kind: r.status === 'declined' ? 'declined' : 'approved', reason: r.decisionNote || '',
     text: r.status === 'declined' ? `Solicitação ${r.code} recusada.` : `Solicitação ${r.code} aprovada: ${fmtN(r.approvedQty)} selos.`,
   }));
+  // hierarquia da demonstração: um ADM por turno (1º e 2º); o 3º turno fica direto com o gestor
+  const pwAdm = await hashPassword('adm123');
+  const adms = [{ name: 'Marcos Tavares', matricula: '3001', shift: '1º Turno' }, { name: 'Simone Prado', matricula: '3002', shift: '2º Turno' }].map((a) => {
+    const u = { id: randomId(10), ...a, role: 'admin', inspectorNumber: null, sector: 'Qualidade', active: true, createdAt: nowTs - 150 * DAY, mustChangePassword: false, passwordHash: pwAdm, ownerId: mgrs[0].id, ownerRole: 'manager', ownerName: mgrs[0].name, lastLoginAt: nowTs - 7200000 };
+    repo.put('users', u); return u;
+  });
+  const shiftMap = { A: '1º Turno', B: '2º Turno', C: '3º Turno' };
+  const byShift = { '1º Turno': adms[0], '2º Turno': adms[1] };
+  const gestor = { id: mgrs[0].id, role: 'manager', name: mgrs[0].name };
+  const ownerOf = {};
+  repo.all('users').forEach((u) => {
+    if (u.role === 'manager') { u.shift = ''; repo.put('users', u); return; }
+    if (u.role !== 'requester') return;
+    u.shift = shiftMap[u.shift] || u.shift;
+    const o = byShift[u.shift] || gestor;
+    Object.assign(u, { ownerId: o.id, ownerRole: o.role, ownerName: o.name, createdBy: o.id });
+    ownerOf[u.id] = o; repo.put('users', u);
+  });
+  ['requests', 'deliveries', 'checks'].forEach((c) => repo.all(c).forEach((x) => { x.teamId = ownerOf[x.userId]?.id ?? null; if (x.shift) x.shift = shiftMap[x.shift] || x.shift; repo.put(c, x); }));
+  // avisos de pedidos pendentes: caixa comum dos gestores + ADM do time
+  repo.all('notifications').filter((n) => mgrs.some((m) => m.id === n.userId)).forEach((n) => repo.del('notifications', n.id));
+  repo.all('requests').filter((r) => r.status === 'pending').forEach((r) => {
+    const n = { text: `${r.userName} (nº ${r.inspectorNumber}) pediu ${fmtN(Math.round(r.quantity / s.sealsPerCard))} cartelas (${fmtN(r.quantity)} selos)${isEmergency(r) ? ' · EMERGENCIAL' : ''}`, requestId: r.id, at: r.createdAt, read: false, kind: isEmergency(r) ? 'emergency' : 'new' };
+    repo.put('notifications', { id: randomId(8), userId: MANAGERS_INBOX, ...n });
+    const o = ownerOf[r.userId]; if (o && o.role === 'admin') repo.put('notifications', { id: randomId(8), userId: o.id, ...n });
+  });
   return true;
 }
