@@ -126,7 +126,7 @@ export async function createFirebaseApi(config) {
         } else snap.docChanges().forEach((ch) => { changed = true; if (ch.type === 'removed') col(c).delete(ch.doc.id); else col(c).set(ch.doc.id, ch.doc.data()); });
         if (first) { if (!snap.metadata.fromCache) done(); else if (!timer) timer = setTimeout(done, 5000); }
         else if (changed) emitChange();
-      }, (err) => { if (first) { first = false; clearTimeout(timer); reject(err); } }));
+      }, (err) => { if (first) { first = false; clearTimeout(timer); if (c === 'notifications' || c === 'audit') resolve(); else reject(err); } }));
     })));
     return ready;
   }
