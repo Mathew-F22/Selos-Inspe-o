@@ -66,7 +66,9 @@ Abra `http://localhost:3000`. Os dados ficam em `./data/selos.db` (mude com a va
 5. Acesse o endereço, entre com `admin` / `admin123`, crie sua senha, cadastre os gestores e inspetores.
 6. Mande o link para os colaboradores. No celular: Chrome → menu ⋮ → **Instalar app**; iPhone: Safari → Compartilhar → **Adicionar à Tela de Início**.
 
-Variáveis opcionais: `PORT` (o Railway define sozinho), `DATA_DIR` (padrão `/data` no Docker), `SEED_DEMO=1` para iniciar com dados de exemplo.
+Variáveis opcionais: `ADMIN_PASSWORD` (senha inicial do `admin`, em vez de `admin123`), `PORT` (o Railway define sozinho), `DATA_DIR` (padrão `/data`; com volume no Railway o caminho do volume é usado automaticamente), `SEED_DEMO=1` para iniciar com dados de exemplo.
+
+Para conferir se o volume está ativo, abra `https://SEU-ENDERECO/api/health`: deve aparecer `"persistent":true`.
 
 **Render:** o `render.yaml` também funciona, mas o disco persistente do Render só existe no plano pago. No plano grátis os dados somem quando o serviço reinicia.
 
