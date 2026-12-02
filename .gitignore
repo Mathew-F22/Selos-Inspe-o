@@ -4,3 +4,4 @@ data/
 *.db-*
 _*.cjs
 _*.mjs
+dados/

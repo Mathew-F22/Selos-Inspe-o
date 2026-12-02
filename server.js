@@ -2,7 +2,8 @@
 // Banco: SQLite embutido (node:sqlite). Serve o app (PWA) e a API em /api/rpc.
 
 import http from 'node:http';
-import { readFile, stat, mkdir } from 'node:fs/promises';
+import { readFile, stat, mkdir, readdir, unlink } from 'node:fs/promises';
+import os from 'node:os';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -120,4 +121,22 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, () => console.log(`Selos de Inspeção rodando em http://localhost:${PORT} (dados em ${DATA_DIR})`));
+// Backup automático: uma cópia consistente do banco por dia em DATA_DIR/backups (mantém as 30 mais recentes)
+const BACKUP_DIR = path.join(DATA_DIR, 'backups');
+async function dailyBackup() {
+  try {
+    await mkdir(BACKUP_DIR, { recursive: true });
+    const day = new Date().toISOString().slice(0, 10);
+    const file = path.join(BACKUP_DIR, `selos_${day}.db`);
+    if (!existsSync(file)) db.exec(`VACUUM INTO '${file.replace(/'/g, "''")}'`);
+    const old = (await readdir(BACKUP_DIR)).filter((f) => /^selos_\d{4}-\d{2}-\d{2}\.db$/.test(f)).sort().reverse().slice(30);
+    for (const f of old) await unlink(path.join(BACKUP_DIR, f));
+  } catch (err) { console.error('Falha no backup automático:', err.message); }
+}
+if (!DEMO) { dailyBackup(); setInterval(dailyBackup, 3600000).unref(); }
+
+server.listen(PORT, () => {
+  console.log(`Selos de Inspeção rodando em http://localhost:${PORT} (dados em ${DATA_DIR})`);
+  const ips = Object.values(os.networkInterfaces()).flat().filter((i) => i && i.family === 'IPv4' && !i.internal).map((i) => i.address);
+  if (ips.length) console.log(`Na rede da empresa: ${ips.map((ip) => `http://${ip}:${PORT}`).join('  ou  ')}`);
+});

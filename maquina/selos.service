@@ -1,0 +1,16 @@
+# Linux (systemd). Ajuste User e os caminhos e copie para /etc/systemd/system/selos.service
+[Unit]
+Description=Selos de Inspecao
+After=network-online.target
+
+[Service]
+User=selos
+WorkingDirectory=/opt/selos-inspecao
+Environment=PORT=3000
+Environment=DATA_DIR=/opt/selos-inspecao/dados
+ExecStart=/usr/bin/node --no-warnings server.js
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
