@@ -57,11 +57,15 @@ npm run demo          # base de demonstração: gestor 1001/gestor123, inspetor 
 
 Abra `http://localhost:3000`. Os dados ficam em `./data/selos.db` (mude com a variável `DATA_DIR`).
 
-## Rodar numa máquina da planta (recomendado)
+## Colocar no ar: GitHub Pages + Firebase (recomendado)
+
+Passo a passo em [`CONFIGURAR-FIREBASE.md`](CONFIGURAR-FIREBASE.md). Com `public/js/firebase-config.js` preenchido, o app usa Firebase Auth (login por matrícula) e Firestore, com as regras de `firestore.rules`. O workflow `.github/workflows/pages.yml` publica a pasta `public/` a cada push. Sem configuração, o mesmo código funciona com o servidor Node abaixo ou em modo demonstração.
+
+## Rodar numa máquina da planta
 
 Passo a passo em [`maquina/COMO-INSTALAR.md`](maquina/COMO-INSTALAR.md): Node.js 22, `maquina/iniciar-windows.bat` (ou `maquina/selos.service` no Linux), início automático, link na rede interna ou HTTPS pelo Tailscale Funnel. O servidor faz backup diário em `dados/backups`.
 
-## Publicar no Railway (alternativa na nuvem)
+## Publicar no Railway (alternativa)
 
 1. Crie um repositório no GitHub com o conteúdo desta pasta.
 2. No Railway: **New Project → Deploy from GitHub repo** e escolha o repositório. O `Dockerfile` e o `railway.json` já estão prontos.
