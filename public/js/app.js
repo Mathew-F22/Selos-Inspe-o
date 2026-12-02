@@ -30,7 +30,13 @@ const isIOS = () => /iphone|ipad|ipod/i.test(navigator.userAgent);
 
 async function boot() {
   S.api = await createApi();
-  if (S.api.mode === 'server' && 'serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+  if (/^(localhost|127\.)/.test(location.hostname)) window.__selos = S; // testes locais
+  if (S.api.online && 'serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
+  if (S.api.mode === 'firebase') {
+    S.needsSetup = !S.api.token && await S.api.needsSetup();
+    // atualizações em tempo real (novos pedidos, decisões do gestor)
+    S.api.onChange(() => { if (S.data && !document.querySelector('.scrim')) refresh().then(renderSoft).catch(() => {}); });
+  }
   if (S.api.token) { try { await refresh(); } catch { await S.api.logout(); } }
   render();
   window.addEventListener('hashchange', render);
@@ -87,7 +93,7 @@ const go = (id) => { if (location.hash === `#${id}`) render(); else location.has
 
 function render() {
   closeAllWindows();
-  if (!S.data) return renderLogin();
+  if (!S.data) return S.needsSetup ? renderSetup() : renderLogin();
   if (S.data.user.mustChangePassword) return renderForcePassword();
   S.route = currentRoute();
   renderShell();
@@ -188,6 +194,27 @@ function renderLogin() {
   $$('[data-demo]').forEach((b) => b.addEventListener('click', () => { const [m, p] = b.dataset.demo.split('|'); $('#lg-m').value = m; $('#lg-p').value = p; form.requestSubmit(); }));
 }
 
+function renderSetup() {
+  app.innerHTML = `<div class="login"><section class="login-hero"><div class="wordmark">${sealSVG('QC', 30, '#1E9A4B', { label: '' })} Electrolux Group</div>${sealCloud()}
+    <div style="position:relative;display:grid;gap:14px"><h1>Vamos configurar o sistema.</h1><p>Crie o primeiro gestor. Depois, dentro do app, você cadastra os outros gestores e os inspetores com matrícula e senha.</p></div><div class="foot">Primeiro acesso</div></section>
+    <section class="login-pane"><form class="login-card" id="su-form">
+      <div><h2>Criar gestor</h2><div class="sub">Esta tela aparece só uma vez.</div></div>
+      <div class="field"><label for="su-n">Nome completo</label><input class="input" id="su-n" autocomplete="name" required></div>
+      <div class="field"><label for="su-m">Matrícula</label><input class="input" id="su-m" autocomplete="username" autocapitalize="none" required></div>
+      <div class="field"><label for="su-p">Senha</label><input class="input" id="su-p" type="password" autocomplete="new-password" required minlength="6"><span class="hint">Pelo menos 6 caracteres, com letras e números.</span></div>
+      <div class="field"><label for="su-p2">Repita a senha</label><input class="input" id="su-p2" type="password" autocomplete="new-password" required></div>
+      <div class="error-text" id="su-err" role="alert"></div>
+      <button class="btn btn-primary btn-block" id="su-btn" style="min-height:50px">Criar e entrar</button>
+    </form></section></div>`;
+  $('#su-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if ($('#su-p').value !== $('#su-p2').value) { $('#su-err').textContent = 'As senhas não são iguais.'; return; }
+    const btn = $('#su-btn'); btn.disabled = true; btn.textContent = 'Criando…'; $('#su-err').textContent = '';
+    try { await S.api.setup({ name: $('#su-n').value, matricula: $('#su-m').value, password: $('#su-p').value }); S.needsSetup = false; lsSet('selos.lastMatricula', $('#su-m').value.trim()); await refresh(); location.hash = ''; render(); toast('Sistema configurado'); }
+    catch (err) { $('#su-err').textContent = err.message; btn.disabled = false; btn.textContent = 'Criar e entrar'; if (err.status === 409) { S.needsSetup = false; render(); } }
+  });
+}
+
 function renderForcePassword() {
   const u = S.data.user;
   app.innerHTML = `<div class="login"><section class="login-hero"><div class="wordmark">${sealSVG(u.inspectorNumber || 'QC', 30, settings().sealColor, { label: '' })} Electrolux Group</div>
@@ -284,7 +311,7 @@ const VIEWS = {
       : est.canRequest
       ? (est.level === 'critical' ? `Seu estoque não cobre o prazo de entrega (${s.leadTimeDays} dias úteis). Solicite agora.` : 'Você atingiu a margem de segurança. Já pode solicitar a reimpressão.')
       : `Você poderá solicitar a partir de <b>${dateLong(est.reprintAt)}</b>, quando o estoque chegar à margem de segurança.`;
-    const installCard = !isStandalone() && S.api.mode === 'server' ? `<div class="install-banner">${icon('phone')}<div style="flex:1"><b>Instale o app no celular</b><p>Acesso com um toque, direto da tela inicial.</p></div><button class="btn btn-sm" data-action="install">Instalar</button></div>` : '';
+    const installCard = !isStandalone() && S.api.online ? `<div class="install-banner">${icon('phone')}<div style="flex:1"><b>Instale o app no celular</b><p>Acesso com um toque, direto da tela inicial.</p></div><button class="btn btn-sm" data-action="install">Instalar</button></div>` : '';
     return {
       title: `Olá, ${u.name.split(' ')[0]}`,
       sub: `Inspetor nº ${esc(u.inspectorNumber || '—')} · ${esc(u.sector || '')}${u.shift ? ` · turno ${esc(u.shift)}` : ''}`,
@@ -564,7 +591,7 @@ const VIEWS = {
     const deliveredMonth = S.data.allDeliveries.filter((d) => d.at >= k.monthStart).reduce((a, d) => a + d.quantity, 0);
     return {
       title: 'Painel',
-      sub: `${esc(s.plantName)} · ${inspectors.length} inspetores ativos · atualizado ${fmt.rel(S.data.serverTime)}`,
+      sub: `${esc(s.plantName)} · ${inspectors.length} ${inspectors.length === 1 ? "inspetor ativo" : "inspetores ativos"} · atualizado ${fmt.rel(S.data.serverTime)}`,
       actions: `<button class="btn btn-primary btn-sm" data-go="aprovacoes">${icon('inbox')}Aprovar (${k.pendingCount})</button>`,
       html: `
       <div class="grid grid-4">
@@ -1057,7 +1084,7 @@ const ACTIONS = {
     const sel = S.data.requests.filter((r) => r.status === 'approved' && S.prodSel.has(r.id));
     if (!sel.length) { toast('Selecione ao menos uma solicitação.', 'info'); return; }
     const total = sel.reduce((a, r) => a + deliveredQty(r), 0);
-    const canPrint = S.api.mode === 'server';
+    const canPrint = S.api.online;
     const rowsHtml = sel.map((r) => `<tr style="cursor:default"><td>${miniSeal(r.inspectorNumber)}</td><td><b>${esc(r.userName)}</b><div class="small muted">${esc(r.code)}${isEmergency(r) ? ' · emergencial' : ''}</div></td><td class="r">${fmt.n1(cardsOf(deliveredQty(r)))}</td><td class="r">${fmt.n(deliveredQty(r))}</td><td class="r">${fmt.n1(rollsFor(deliveredQty(r), s.sealsPerRoll))}</td></tr>`).join('');
     openWindow({
       title: `Ordem de impressão · ${sel.length} inspetores`, wide: true,
@@ -1151,7 +1178,7 @@ const ACTIONS = {
 };
 
 function downloadOrCopy(name, content, type) {
-  if (S.api.mode === 'server') {
+  if (S.api.online) {
     const url = URL.createObjectURL(new Blob([content], { type }));
     const a = document.createElement('a'); a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 2000);

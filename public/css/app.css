@@ -72,7 +72,7 @@ h1, h2, h3 { font-family: var(--font-display); text-wrap: balance; margin: 0; }
 /* ---------- Boot / Login ---------- */
 .boot { min-height: 100%; display: grid; place-items: center; color: var(--fg-3); }
 .login {
-  min-height: 100%; display: grid; grid-template-columns: 1.1fr 1fr;
+  min-height: 100vh; min-height: 100dvh; display: grid; grid-template-columns: 1.1fr 1fr;
 }
 .login-hero {
   background: radial-gradient(120% 90% at 0% 0%, #0B3A78 0%, #041E41 55%, #020F22 100%);

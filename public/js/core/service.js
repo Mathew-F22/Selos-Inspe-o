@@ -51,15 +51,17 @@ const fmtD = (t) => new Date(t).toLocaleDateString('pt-BR', { day: '2-digit', mo
 
 function publicUser(u) {
   if (!u) return null;
-  const { passwordHash, failedAttempts, lockedUntil, ...rest } = u;
+  const { passwordHash, failedAttempts, lockedUntil, authUid, authEmail, ...rest } = u;
   return { ...rest, locked: !!(lockedUntil && lockedUntil > Date.now()) };
 }
-function validatePassword(p) {
+export function validatePassword(p) {
   if (!p || p.length < 6) throw new AppError('A senha precisa ter pelo menos 6 caracteres.');
   if (!/[A-Za-z]/.test(p) || !/\d/.test(p)) throw new AppError('Use letras e números na senha.');
 }
 
-export function createService(repo, { now = () => Date.now() } = {}) {
+export function createService(repo, { now = () => Date.now(), resolveUser = null, hashPasswords = true } = {}) {
+  // resolveUser: no modo Firebase o login é feito pelo Firebase Auth e o usuário atual vem daqui
+  const mkHash = hashPasswords ? hashPassword : async () => null;
   const settings = () => ({ ...DEFAULT_SETTINGS, ...(repo.get('settings', 'main') || {}) });
 
   function audit(actor, action, detail) {
@@ -124,7 +126,7 @@ export function createService(repo, { now = () => Date.now() } = {}) {
     async changeOwnPassword(user, { current, next }) {
       if (!user.mustChangePassword && !(await verifyPassword(current || '', user.passwordHash))) throw new AppError('Senha atual incorreta.');
       validatePassword(next);
-      user.passwordHash = await hashPassword(next); user.mustChangePassword = false;
+      user.passwordHash = await mkHash(next); user.mustChangePassword = false;
       repo.put('users', user);
       audit(user, 'Senha alterada', 'Pelo próprio usuário');
       return { user: publicUser(user) };
@@ -301,10 +303,10 @@ export function createService(repo, { now = () => Date.now() } = {}) {
         created = true;
         const given = String(p.password || '');
         if (given) validatePassword(given); else temp = tempPassword();
-        u = { id: randomId(10), createdAt: now(), mustChangePassword: given ? p.requireChange !== false : true, passwordHash: await hashPassword(given || temp) };
+        u = { id: randomId(10), createdAt: now(), mustChangePassword: given ? p.requireChange !== false : true, passwordHash: await mkHash(given || temp) };
       } else if (p.password) {
         validatePassword(p.password);
-        u.passwordHash = await hashPassword(p.password); u.mustChangePassword = p.requireChange !== false; u.lockedUntil = null; u.failedAttempts = 0;
+        u.passwordHash = await mkHash(p.password); u.mustChangePassword = p.requireChange !== false; u.lockedUntil = null; u.failedAttempts = 0;
       }
       Object.assign(u, {
         name, matricula, role, inspectorNumber: num || null, sector: String(p.sector || '').slice(0, 60),
@@ -320,7 +322,7 @@ export function createService(repo, { now = () => Date.now() } = {}) {
       requireManager(user);
       const u = repo.get('users', id); if (!u) throw new AppError('Cadastro não encontrado.', 404);
       const temp = tempPassword();
-      u.passwordHash = await hashPassword(temp); u.mustChangePassword = true; u.lockedUntil = null; u.failedAttempts = 0;
+      u.passwordHash = await mkHash(temp); u.mustChangePassword = true; u.lockedUntil = null; u.failedAttempts = 0;
       repo.put('users', u);
       repo.all('sessions').filter((s) => s.userId === u.id).forEach((s) => repo.del('sessions', s.id));
       audit(user, 'Senha redefinida', `${u.name} · senha provisória gerada`);
@@ -331,7 +333,7 @@ export function createService(repo, { now = () => Date.now() } = {}) {
       requireManager(user);
       const u = repo.get('users', id); if (!u) throw new AppError('Cadastro não encontrado.', 404);
       validatePassword(password);
-      u.passwordHash = await hashPassword(password); u.mustChangePassword = !!requireChange; u.lockedUntil = null; u.failedAttempts = 0;
+      u.passwordHash = await mkHash(password); u.mustChangePassword = !!requireChange; u.lockedUntil = null; u.failedAttempts = 0;
       repo.put('users', u);
       repo.all('sessions').filter((s) => s.userId === u.id).forEach((s) => repo.del('sessions', s.id));
       audit(user, 'Senha alterada pelo gestor', u.name);
@@ -395,7 +397,12 @@ export function createService(repo, { now = () => Date.now() } = {}) {
       if (!fn) throw new AppError('Ação desconhecida.', 404);
       if (action === 'login') return fn(payload);
       if (action === 'logout') return fn(null, payload, token);
-      const user = auth(token);
+      let user;
+      if (resolveUser) {
+        user = resolveUser();
+        if (!user) throw new AppError('Sessão expirada. Entre novamente.', 401);
+        if (user.active === false) throw new AppError('Acesso desativado. Procure o gestor.', 401);
+      } else user = auth(token);
       if (user.mustChangePassword && !['changeOwnPassword', 'bootstrap'].includes(action)) throw new AppError('Troque sua senha provisória para continuar.', 403);
       return fn(user, payload);
     },

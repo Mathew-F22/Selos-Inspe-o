@@ -1,5 +1,6 @@
 // Camada de dados: usa o servidor quando disponível; caso contrário, modo demonstração local.
 import { createService, seedDemo } from './core/service.js';
+import { firebaseConfig } from './firebase-config.js';
 
 const TOKEN_KEY = 'selos.token';
 const store = {
@@ -26,6 +27,11 @@ function localRepo() {
 }
 
 export async function createApi() {
+  // Com o Firebase configurado (site estático no GitHub Pages), os dados ficam no Firestore.
+  if (firebaseConfig && firebaseConfig.apiKey) {
+    const { createFirebaseApi } = await import('./fb-api.js');
+    return createFirebaseApi(firebaseConfig);
+  }
   // Modo demonstração só quando a página está num host estático (sem servidor).
   // Se o servidor não responder por falha de rede, continua em modo servidor (nunca grava dados locais por engano).
   let mode = 'demo';
@@ -69,6 +75,7 @@ export async function createApi() {
 
   return {
     mode,
+    online: mode === 'server',
     get token() { return token; },
     async login(matricula, password) {
       const r = await call('login', { matricula, password, device: navigator.userAgent });
