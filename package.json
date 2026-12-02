@@ -1,0 +1,12 @@
+{
+  "name": "selos-inspecao",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Sistema de requisição de selos de inspeção (PWA + API Node.js + SQLite, sem dependências)",
+  "type": "module",
+  "engines": { "node": ">=22.5" },
+  "scripts": {
+    "start": "node --no-warnings server.js",
+    "demo": "node --no-warnings server.js --demo"
+  }
+}

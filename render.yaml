@@ -1,0 +1,14 @@
+# Alternativa ao Railway. O disco persistente do Render exige plano pago (Starter).
+services:
+  - type: web
+    name: selos-inspecao
+    runtime: docker
+    plan: starter
+    healthCheckPath: /api/health
+    envVars:
+      - key: DATA_DIR
+        value: /data
+    disk:
+      name: selos-data
+      mountPath: /data
+      sizeGB: 1
