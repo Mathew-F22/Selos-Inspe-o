@@ -2,7 +2,7 @@ import { createApi } from './api.js';
 import { STATUS, REASONS, ROLE_LABEL, SHIFTS } from './core/service.js';
 import {
   estimateStock, demandProjection, managerKpis, requestAnomaly, deliveredQty, weeklyDemand, DAY, mergeDeliveries,
-  rollsFor, rollsCeil, isEmergency, consumptionModel, safetyLabel, workflowRolls, scenario, OPEN_STATUSES, distributeRolls,
+  rollsFor, rollsCeil, isEmergency, consumptionModel, safetyLabel, weeklyShare, workflowRolls, scenario, OPEN_STATUSES, distributeRolls,
 } from './core/analytics.js';
 import { esc, $, $$, fmt, icon, initials, sealSVG, toast, openWindow, confirmWindow, closeAllWindows, copyText, weeklyChart, stockChart, bindChart, gauge, sparkline } from './ui.js';
 
@@ -505,7 +505,7 @@ const VIEWS = {
     const v = S.calc || (S.calc = {
       inspectors: s.inspectorsPlanned, taktPerHour: s.taktPerHour, opTimeSec: s.opTimeSec, rotationHours: s.rotationHours,
       postsMin: s.postsMin, postsMax: s.postsMax, postsAvg: s.postsAvg, sealsPerProduct: s.sealsPerProduct, workdaysPerWeek: s.workdaysPerWeek,
-      sealsPerRoll: s.sealsPerRoll, sealsPerCard: perCard(), periodDays: 22, safetyType: s.safetyType, safetyValue: s.safetyValue, leadTimeDays: s.leadTimeDays,
+      sealsPerRoll: s.sealsPerRoll, sealsPerCard: perCard(), periodDays: 22, safetyType: s.safetyType, safetyValue: s.safetyValue, serviceLevel: s.serviceLevel, rollsPerWeek: s.rollsPerWeek, leadTimeDays: s.leadTimeDays,
       currentStock: isStaff() ? s.sealsPerRoll : stockFor(S.data.user.id).stock, costPerRoll: s.costPerRoll,
     });
     const field = (k, label, hint = '') => `<div class="field"><label for="c-${k}">${label}</label><input class="input" id="c-${k}" data-k="${k}" inputmode="decimal" value="${esc(v[k])}">${hint ? `<span class="hint">${hint}</span>` : ''}</div>`;
@@ -528,8 +528,9 @@ const VIEWS = {
           <div class="grid grid-2" style="gap:12px">${field('periodDays', 'Período (dias úteis)')}${field('sealsPerCard', 'Selos por cartela')}</div>
           <div class="grid grid-2" style="gap:12px">${field('sealsPerRoll', 'Selos por bobina')}${field('costPerRoll', 'Custo por bobina (R$)')}</div>
           ${field('leadTimeDays', 'Prazo de entrega (dias úteis)')}
-          <div class="field"><span class="label">Margem de segurança</span><div class="segmented">${[['days', 'Dias'], ['seals', 'Selos'], ['percent', '% bobina']].map(([k, l]) => `<button type="button" data-st="${k}" aria-pressed="${v.safetyType === k}">${l}</button>`).join('')}</div></div>
-          ${field('safetyValue', 'Valor da margem')}
+          <div class="field"><span class="label">Margem de segurança</span><div class="segmented">${[['auto', 'Auto'], ['days', 'Dias'], ['seals', 'Selos'], ['percent', '% bobina']].map(([k, l]) => `<button type="button" data-st="${k}" aria-pressed="${v.safetyType === k}">${l}</button>`).join('')}</div></div>
+          <div class="grid grid-2" style="gap:12px">${field('safetyValue', 'Valor da margem', 'Dias, selos ou % (tipos manuais).')}${field('serviceLevel', 'Nível de serviço (%)', 'Usado na margem automática.')}</div>
+          ${field('rollsPerWeek', 'Bobinas recebidas por semana', 'Limita o ponto de reimpressão à cota semanal de cada inspetor (0 = sem limite).')}
           ${field('currentStock', 'Estoque atual de um inspetor (selos)', 'Para calcular a data de reimpressão e de fim.')}
         </form>
         <div class="span-2 stack" id="calc-out"></div>
@@ -546,12 +547,22 @@ const VIEWS = {
       </section>` : ''}`,
       mount(root) {
         const out = $('#calc-out', root);
+        const inp = (k, label, hint = '') => `<div class="field"><label for="cr-${k}">${label}</label><input class="input" id="cr-${k}" data-k="${k}" inputmode="decimal" value="${esc(v[k])}">${hint ? `<span class="hint">${hint}</span>` : ''}</div>`;
+        out.innerHTML = `<div class="stack" id="calc-a"></div>
+            <section class="card stack">
+              <div class="card-head" style="margin:0"><h3>Reimpressão de um inspetor</h3><span class="sub" id="calc-stock-sub"></span></div>
+              <div id="calc-r"></div>
+              <div class="field"><span class="label">Ajustar margem de segurança</span><div class="segmented">${[['auto', 'Automática'], ['days', 'Dias'], ['seals', 'Selos'], ['percent', '% bobina']].map(([k, l]) => `<button type="button" data-st="${k}" aria-pressed="${v.safetyType === k}">${l}</button>`).join('')}</div></div>
+              <div class="grid grid-4" style="gap:12px">${inp('serviceLevel', 'Nível de serviço (%)', 'Margem automática.')}${inp('safetyValue', 'Valor manual', 'Dias, selos ou %.')}${inp('rollsPerWeek', 'Bobinas por semana')}${inp('leadTimeDays', 'Prazo (dias úteis)')}</div>
+              ${isManager() ? `<div class="flex" style="justify-content:flex-end;gap:8px;flex-wrap:wrap"><span class="hint" style="flex:1;min-width:200px">Estes valores valem só para esta simulação. Para aplicar a todos os inspetores, salve nos parâmetros.</span><button type="button" class="btn btn-primary btn-sm" id="calc-save-safety">Salvar margem nos parâmetros</button></div>` : ''}
+            </section>
+            <div id="calc-c"></div>`;
         const draw = () => {
           const r = scenario(v);
           const pc = Math.max(1, Number(v.sealsPerCard) || 1);
           const wd = (d) => Date.now() + d * (7 / (Number(v.workdaysPerWeek) || 5)) * DAY;
           const scen = [1, 2, 3].map((p) => ({ label: `${p} posto${p > 1 ? 's' : ''}/dia`, ...scenario({ ...v, postsMin: p, postsMax: p, postsAvg: p }) }));
-          out.innerHTML = `
+          $('#calc-a', out).innerHTML = `
             <div class="grid grid-4" style="gap:12px">
               <div class="card kpi"><span class="k-label">Selos/dia por inspetor</span><span class="k-value">${fmt.n(r.m.dailyAvg)}</span><span class="k-foot">${fmt.n(r.m.dailyMin)} a ${fmt.n(r.m.dailyMax)} · ${fmt.n1(r.m.dailyAvg / pc)} cartelas</span></div>
               <div class="card kpi"><span class="k-label">Cartelas no período</span><span class="k-value">${fmt.n(Math.ceil(r.period.avg / pc))}</span><span class="k-foot">${fmt.n(r.period.avg)} selos · equipe</span></div>
@@ -569,21 +580,20 @@ const VIEWS = {
                 <dt>Bobinas</dt><dd>${fmt.n(r.period.avg)} ÷ ${fmt.n(r.perRoll)} = ${fmt.n1(r.rolls.avg)} → <b>${r.rollsCeil.avg}</b></dd>
                 <dt>Uma bobina dura (por inspetor)</dt><dd>${fmt.n1(r.rollDaysPerInspector.fast)} a ${fmt.n1(r.rollDaysPerInspector.slow)} dias úteis (média ${fmt.n1(r.rollDaysPerInspector.avg)})</dd>
               </dl>
-            </section>
-            <section class="card">
-              <div class="card-head"><h3>Reimpressão de um inspetor</h3><span class="sub">estoque de ${fmt.n(v.currentStock)} selos</span></div>
-              <div class="grid grid-3" style="gap:10px">
-                <div class="kpi"><span class="k-label">Margem de segurança</span><span class="k-value" style="font-size:22px">${fmt.n(r.safetyPer)}</span><span class="k-foot">${esc(safetyLabel(v))}</span></div>
+            </section>`;
+          $('#calc-stock-sub', out).textContent = `estoque de ${fmt.n(v.currentStock)} selos`;
+          $('#calc-r', out).innerHTML = `<div class="grid grid-3" style="gap:10px">
+                <div class="kpi"><span class="k-label">Margem de segurança</span><span class="k-value" style="font-size:22px">${fmt.n(r.safetyPer)}</span><span class="k-foot">${esc(safetyLabel(v))}${isFinite(r.share) ? ` · cota semanal ${fmt.n(r.share)}` : ''}</span></div>
                 <div class="kpi"><span class="k-label">Ponto de reimpressão</span><span class="k-value" style="font-size:22px">${fmt.n(r.reprintPoint)}</span><span class="k-foot">${dateLong(wd(r.daysToReprint))} · em ${fmt.n1(r.daysToReprint)} dias úteis</span></div>
                 <div class="kpi"><span class="k-label">Selos acabam</span><span class="k-value" style="font-size:22px">${fmt.date(wd(r.daysToEnd))}</span><span class="k-foot">em ${fmt.n1(r.daysToEnd)} dias úteis</span></div>
-              </div>
-            </section>
-            <div class="table-wrap"><table class="data"><thead><tr><th>Cenário</th><th class="r">Selos/insp./dia</th><th class="r">Equipe/dia</th><th class="r">Cartelas no período</th><th class="r">Bobinas</th><th class="r">Bobina dura</th><th class="r">Custo</th></tr></thead><tbody>
+              </div>`;
+          $('#calc-c', out).innerHTML = `<div class="table-wrap"><table class="data"><thead><tr><th>Cenário</th><th class="r">Selos/insp./dia</th><th class="r">Equipe/dia</th><th class="r">Cartelas no período</th><th class="r">Bobinas</th><th class="r">Bobina dura</th><th class="r">Custo</th></tr></thead><tbody>
               ${[...scen, { label: 'Seu cenário (média)', ...r, current: true }].map((x) => `<tr style="cursor:default;${x.current ? 'font-weight:650' : ''}"><td>${x.label}</td><td class="r">${fmt.n(x.m.dailyAvg)}</td><td class="r">${fmt.n(x.daily.avg)}</td><td class="r">${fmt.n(Math.ceil(x.period.avg / pc))}</td><td class="r">${x.rollsCeil.avg} <span class="muted">(${fmt.n1(x.rolls.avg)})</span></td><td class="r">${fmt.n1(x.rollDaysPerInspector.avg)} d</td><td class="r">${fmt.money(x.cost)}</td></tr>`).join('')}
             </tbody></table></div>`;
         };
-        root.addEventListener('input', (e) => { const k = e.target.dataset?.k; if (!k) return; v[k] = Number(String(e.target.value).replace(',', '.')) || 0; draw(); });
-        root.addEventListener('click', (e) => { const b = e.target.closest('[data-st]'); if (b) { v.safetyType = b.dataset.st; $$('[data-st]', root).forEach((x) => x.setAttribute('aria-pressed', x === b)); draw(); } });
+        root.addEventListener('input', (e) => { const k = e.target.dataset?.k; if (!k) return; v[k] = Number(String(e.target.value).replace(',', '.')) || 0; $$(`[data-k="${k}"]`, root).forEach((x) => { if (x !== e.target) x.value = e.target.value; }); draw(); });
+        root.addEventListener('click', (e) => { const b = e.target.closest('[data-st]'); if (b) { v.safetyType = b.dataset.st; $$('[data-st]', root).forEach((x) => x.setAttribute('aria-pressed', x.dataset.st === b.dataset.st)); draw(); } });
+        $('#calc-save-safety', root)?.addEventListener('click', async () => { try { await act('saveSettings', { safetyType: v.safetyType, safetyValue: Number(v.safetyValue) || 0, serviceLevel: Number(v.serviceLevel) || 95, rollsPerWeek: Number(v.rollsPerWeek) || 0, leadTimeDays: Number(v.leadTimeDays) || 0 }, 'Margem de segurança salva nos parâmetros'); } catch {} });
         draw();
         const dOut = $('#dist-out', root);
         if (dOut) {
@@ -944,8 +954,9 @@ const VIEWS = {
         </section>
         <section class="card stack">
           <div class="card-head"><h3>Margem de segurança e pedidos</h3></div>
-          <div class="field"><span class="label">Tipo de margem</span><div class="segmented">${[['days', 'Dias de consumo'], ['seals', 'Quantidade de selos'], ['percent', '% da bobina']].map(([k, l]) => `<button type="button" data-st="${k}" aria-pressed="${s.safetyType === k}">${l}</button>`).join('')}</div><input type="hidden" name="safetyType" id="st-safetyType" value="${esc(s.safetyType)}"></div>
-          ${f('safetyValue', 'Valor da margem', s.safetyValue, 'O inspetor só pode pedir pelo fluxo normal quando o estoque estimado chegar a: consumo × prazo + margem.')}
+          <div class="field"><span class="label">Tipo de margem</span><div class="segmented">${[['auto', 'Automática'], ['days', 'Dias'], ['seals', 'Selos'], ['percent', '% bobina']].map(([k, l]) => `<button type="button" data-st="${k}" aria-pressed="${s.safetyType === k}">${l}</button>`).join('')}</div><input type="hidden" name="safetyType" id="st-safetyType" value="${esc(s.safetyType)}"></div>
+          <div class="grid grid-2" style="gap:12px">${f('serviceLevel', 'Nível de serviço (%)', s.serviceLevel, 'Margem automática = z(nível) × variação diária do consumo × √prazo.')}${f('rollsPerWeek', 'Bobinas recebidas por semana', s.rollsPerWeek, `Cota semanal ≈ ${fmt.n(Math.round(weeklyShare(s)))} selos por inspetor; o ponto de reimpressão automático não passa dela.`)}</div>
+          ${f('safetyValue', 'Valor da margem manual', s.safetyValue, 'Usado nos tipos Dias, Selos e % da bobina. O inspetor só pode pedir pelo fluxo normal quando o estoque estimado chegar a: consumo × prazo + margem.')}
           <div class="grid grid-2" style="gap:12px">${f('leadTimeDays', 'Prazo de entrega (dias úteis)', s.leadTimeDays)}${f('coverageDays', 'Cobertura de cada pedido (dias)', s.coverageDays)}</div>
           <div class="grid grid-2" style="gap:12px">${f('sealsPerCard', 'Selos por cartela', perCard(), 'Os pedidos são feitos em cartelas.')}${f('maxPerRequest', 'Máximo por solicitação (selos)', s.maxPerRequest)}</div>
         </section>

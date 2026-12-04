@@ -20,7 +20,7 @@ export const DEFAULT_SETTINGS = {
   taktPerHour: 240, opTimeSec: 15, rotationHours: 1, postsMin: 1, postsMax: 3, postsAvg: 2, sealsPerProduct: 1,
   inspectorsPlanned: 18, workdaysPerWeek: 5,
   // estoque e pedidos
-  safetyType: 'days', safetyValue: 3, leadTimeDays: 2, coverageDays: 30, sealsPerCard: 500, maxPerRequest: 30000,
+  safetyType: 'auto', safetyValue: 3, serviceLevel: 95, rollsPerWeek: 4, leadTimeDays: 2, coverageDays: 30, sealsPerCard: 500, maxPerRequest: 30000,
   // bobina e impressão
   sealsPerRoll: 15000, costPerRoll: 85, sealDiameterMm: 25, sealColor: '#1E9A4B', plantName: 'Planta Curitiba',
 };
@@ -66,7 +66,8 @@ export function validatePassword(p) {
 export function createService(repo, { now = () => Date.now(), resolveUser = null, hashPasswords = true, checkPassword = null } = {}) {
   // resolveUser: no modo Firebase o login é feito pelo Firebase Auth e o usuário atual vem daqui
   const mkHash = hashPasswords ? hashPassword : async () => null;
-  const settings = () => ({ ...DEFAULT_SETTINGS, ...(repo.get('settings', 'main') || {}) });
+  // marginModel 2: margem automática passou a ser o padrão; configurações salvas antes disso usam a automática até o gestor salvar de novo
+  const settings = () => { const raw = repo.get('settings', 'main') || {}; const s = { ...DEFAULT_SETTINGS, ...raw }; if (!raw.marginModel) s.safetyType = 'auto'; return s; };
 
   function audit(actor, action, detail) {
     repo.put('audit', { id: randomId(8), at: now(), actorId: actor?.id || null, actorName: actor?.name || 'Sistema', action, detail });
@@ -429,11 +430,12 @@ export function createService(repo, { now = () => Date.now(), resolveUser = null
       const cur = settings();
       const num = (k, min, max) => { if (p[k] === undefined || p[k] === '') return cur[k]; const v = Number(p[k]); if (!(v >= min && v <= max)) throw new AppError(`Valor fora do limite em “${k}” (${min} a ${max}).`); return v; };
       const next = {
-        id: 'main',
+        id: 'main', marginModel: 2,
         taktPerHour: num('taktPerHour', 1, 5000), opTimeSec: num('opTimeSec', 1, 3600), rotationHours: num('rotationHours', 0.25, 12),
         postsMin: num('postsMin', 0, 3), postsMax: num('postsMax', 1, 3), postsAvg: num('postsAvg', 0, 3), sealsPerProduct: num('sealsPerProduct', 1, 10),
         inspectorsPlanned: num('inspectorsPlanned', 1, 1000), workdaysPerWeek: num('workdaysPerWeek', 1, 7),
-        safetyType: ['days', 'seals', 'percent'].includes(p.safetyType) ? p.safetyType : cur.safetyType,
+        safetyType: ['auto', 'days', 'seals', 'percent'].includes(p.safetyType) ? p.safetyType : cur.safetyType,
+        serviceLevel: num('serviceLevel', 50, 99.9), rollsPerWeek: num('rollsPerWeek', 0, 1000),
         safetyValue: num('safetyValue', 0, 1000000), leadTimeDays: num('leadTimeDays', 0, 30), coverageDays: num('coverageDays', 1, 180),
         sealsPerCard: num('sealsPerCard', 1, 100000), maxPerRequest: num('maxPerRequest', 10, 1000000),
         sealsPerRoll: num('sealsPerRoll', 100, 1000000), costPerRoll: num('costPerRoll', 0, 100000), sealDiameterMm: num('sealDiameterMm', 5, 60),

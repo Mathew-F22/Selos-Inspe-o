@@ -62,15 +62,43 @@ export function consumptionModel(s) {
   };
 }
 
-// Margem de segurança em selos, conforme o tipo definido pelo gestor
-export function safetySeals(s, rate) {
+// z da normal padrão para o nível de serviço (% de vezes em que o estoque não acaba antes da entrega)
+const Z_TABLE = [[50, 0], [60, 0.253], [70, 0.524], [75, 0.674], [80, 0.842], [85, 1.036], [90, 1.282], [95, 1.645], [97.5, 1.96], [98, 2.054], [99, 2.326], [99.5, 2.576], [99.9, 3.09]];
+export function zFor(level) {
+  const l = Math.min(99.9, Math.max(50, Number(level) || 95));
+  for (let i = 1; i < Z_TABLE.length; i++) {
+    const [x1, z1] = Z_TABLE[i - 1], [x2, z2] = Z_TABLE[i];
+    if (l <= x2) return z1 + (z2 - z1) * (l - x1) / (x2 - x1);
+  }
+  return 3.09;
+}
+// Cota semanal por inspetor: bobinas recebidas por semana × selos por bobina ÷ inspetores
+export function weeklyShare(s) {
+  const rolls = Number(s.rollsPerWeek);
+  if (!(rolls > 0)) return Infinity;
+  const people = Math.max(1, Number(s.inspectors ?? s.inspectorsPlanned) || 1);
+  return rolls * (Number(s.sealsPerRoll) || 15000) / people;
+}
+
+// Margem de segurança em selos, conforme o tipo definido pelo gestor.
+// 'auto': estoque de segurança estatístico = z(nível de serviço) × desvio diário × √prazo,
+// limitado para que o ponto de reimpressão nunca passe da cota semanal de cada inspetor.
+export function safetySeals(s, rate, sigma = null) {
   const v = Number(s.safetyValue) || 0;
+  if (s.safetyType === 'auto') {
+    const lead = Math.max(1, Number(s.leadTimeDays) || 0);
+    const sd = sigma ?? consumptionModel(s).dailySd;
+    const raw = zFor(s.serviceLevel ?? 95) * sd * Math.sqrt(lead);
+    const room = weeklyShare(s) - rate * (Number(s.leadTimeDays) || 0);
+    return Math.max(0, Math.min(raw, room));
+  }
   if (s.safetyType === 'seals') return v;
   if (s.safetyType === 'percent') return (v / 100) * (s.sealsPerRoll || 15000);
   return v * rate; // 'days': dias úteis de consumo
 }
 export function safetyLabel(s) {
   const v = Number(s.safetyValue) || 0;
+  if (s.safetyType === 'auto') return `automática · nível de serviço ${String(s.serviceLevel ?? 95).replace('.', ',')}%`;
   if (s.safetyType === 'seals') return `${v.toLocaleString('pt-BR')} selos`;
   if (s.safetyType === 'percent') return `${v}% da bobina`;
   return `${v} dia${v === 1 ? '' : 's'} útei${v === 1 ? 'l' : 's'} de consumo`;
@@ -141,7 +169,7 @@ export function estimateStock(userId, allDeliveries, checks, s, now = Date.now()
   }
   stock = Math.max(0, stock - rate * workDaysBetween(cursor, now, wpw));
 
-  const safety = safetySeals(s, rate);
+  const safety = safetySeals(s, rate, sigma);
   const reprintPoint = rate * lead + safety;
   const daysLeftWork = rate > 0 ? stock / rate : Infinity;
   const depletionAt = isFinite(daysLeftWork) ? addWorkDays(now, daysLeftWork, wpw) : null;
@@ -277,7 +305,7 @@ export function scenario(v) {
   const days = Number(v.periodDays) || 30; // dias úteis do período
   const daily = { min: m.dailyMin * inspectors, avg: m.dailyAvg * inspectors, max: m.dailyMax * inspectors };
   const period = { min: daily.min * days, avg: daily.avg * days, max: daily.max * days };
-  const safetyPer = safetySeals(v, m.dailyAvg);
+  const safetyPer = safetySeals(v, m.dailyAvg, m.dailySd);
   const lead = Number(v.leadTimeDays) || 0;
   const reprintPoint = m.dailyAvg * lead + safetyPer;
   const stock = Number(v.currentStock) || 0;
@@ -288,7 +316,7 @@ export function scenario(v) {
     rolls: { min: period.min / perRoll, avg: period.avg / perRoll, max: period.max / perRoll },
     rollsCeil: { min: Math.ceil(period.min / perRoll), avg: Math.ceil(period.avg / perRoll), max: Math.ceil(period.max / perRoll) },
     rollDaysPerInspector: { fast: perRoll / Math.max(1, m.dailyMax), avg: perRoll / Math.max(1, m.dailyAvg), slow: perRoll / Math.max(1, m.dailyMin || m.perPost) },
-    weekly: daily.avg * wpw, safetyPer, reprintPoint, daysToReprint, daysToEnd,
+    weekly: daily.avg * wpw, safetyPer, reprintPoint, daysToReprint, daysToEnd, share: weeklyShare(v),
     rollsWithSafety: Math.ceil((period.avg + safetyPer * inspectors) / perRoll),
     cost: Math.ceil(period.avg / perRoll) * (Number(v.costPerRoll) || 0),
   };
